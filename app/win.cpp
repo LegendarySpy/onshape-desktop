@@ -4,15 +4,18 @@
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <shlobj.h>
 #include <wincred.h>
 #include <WebView2.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -20,6 +23,7 @@
 #pragma comment(lib, "dwmapi")
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "shell32")
+#pragma comment(lib, "shlwapi")
 #pragma comment(lib, "version")
 #pragma comment(lib, "WebView2LoaderStatic")
 #pragma comment(linker, "/subsystem:windows /entry:mainCRTStartup")
@@ -29,6 +33,8 @@ uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size
 bool ons_is_cad(const uint8_t *url, size_t len);
 bool ons_resumable(const uint8_t *url, size_t len);
 bool ons_is_sign_in(const uint8_t *url, size_t len);
+bool ons_is_stl(const uint8_t *url, size_t len);
+uint64_t ons_file_name(const uint8_t *part, size_t part_len, uint8_t *out, size_t out_len);
 bool ons_keeps(const uint8_t *domain, size_t len);
 void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit);
 }
@@ -118,6 +124,8 @@ struct Page {
     bool main = true, closing = false;
     std::wstring typed; // An email and password, as JSON, that have not proved right yet.
     ULONGLONG tried = 0;
+    std::wstring parts;   // What the page offered to send to the slicer.
+    std::wstring sending; // The file name of the part being fetched for it.
 };
 
 static Com<ICoreWebView2Environment> env;
@@ -179,6 +187,63 @@ static void remember(Page *p) {
     if (GetWindowPlacement(p->window, &at)) RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Window", REG_BINARY, &at, sizeof at);
 }
 
+// Parts on their way to the slicer. Emptied at launch, and five minutes after the last send.
+static std::filesystem::path outbox() {
+    std::error_code e;
+    return std::filesystem::temp_directory_path(e) / L"Onshape Parts";
+}
+
+static void empty_outbox() {
+    std::error_code e;
+    std::filesystem::remove_all(outbox(), e);
+}
+
+static std::wstring slicer() {
+    wchar_t path[MAX_PATH];
+    DWORD size = MAX_PATH;
+    if (SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, L"bambustudio", nullptr, path, &size)) && PathFileExistsW(path)) return path;
+    ExpandEnvironmentStringsW(L"%ProgramFiles%\\Bambu Studio\\bambu-studio.exe", path, MAX_PATH);
+    return PathFileExistsW(path) ? path : L"";
+}
+
+static void tell(HWND w, const wchar_t *text) { MessageBoxW(w, text, L"Onshape", MB_OK); }
+
+static void send_part(Page *p) {
+    std::vector<std::pair<std::wstring, std::wstring>> parts;
+    for (size_t at = 0; at < p->parts.size();) {
+        size_t end = std::min(p->parts.find(L'\n', at), p->parts.size()), tab = p->parts.find(L'\t', at);
+        if (tab < end) parts.push_back({p->parts.substr(at, tab - at), p->parts.substr(tab + 1, end - tab - 1)});
+        at = end + 1;
+    }
+    if (parts.empty()) return tell(p->window, L"Open a Part Studio with a part in it first.");
+    size_t pick = 1;
+    if (parts.size() > 1) {
+        HMENU menu = CreatePopupMenu();
+        for (size_t i = 0; i < parts.size(); i++) {
+            std::wstring title;
+            for (wchar_t c : parts[i].first) title += c == L'&' ? L"&&" : std::wstring(1, c);
+            AppendMenuW(menu, MF_STRING, i + 1, title.c_str());
+            if (!i) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
+        POINT at;
+        GetCursorPos(&at);
+        pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, at.x, at.y, 0, p->window, nullptr);
+        DestroyMenu(menu);
+    }
+    if (!pick || !p->web) return;
+    std::string url = narrow(parts[pick - 1].second), name = narrow(parts[pick - 1].first);
+    if (!ons_is_stl(bytes(url), url.size()) || url.find_first_of("'\\") != std::string::npos) return;
+    uint8_t file[512];
+    size_t n = ons_file_name(bytes(name), name.size(), file, sizeof file);
+    p->sending = n ? wide(std::string((char *)file, n)) : L"Part.stl";
+    p->web->ExecuteScript((L"Object.assign(document.createElement('a'), { href: '" + wide(url) + L"', download: '' }).click()").c_str(), nullptr);
+}
+
+static void open_in_slicer(Page *p, const std::wstring &file) {
+    ShellExecuteW(nullptr, L"open", slicer().c_str(), (L"\"" + file + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    SetTimer(p->window, 2, 300000, nullptr);
+}
+
 // The saved sign-in, in the user's Credential Manager.
 static std::wstring saved_sign_in() {
     PCREDENTIALW c = nullptr;
@@ -230,6 +295,10 @@ static void message(Page *p, const std::wstring &m) {
     if (m == L"maximize") ShowWindow(p->window, IsZoomed(p->window) ? SW_RESTORE : SW_MAXIMIZE);
     if (m == L"close") PostMessageW(p->window, WM_CLOSE, 0, 0);
     if (m == L"ready") fit(p);
+    if (m.starts_with(L"parts ")) {
+        p->parts = m.substr(6);
+        PostMessageW(p->window, WM_APP + 2, 0, 0);
+    }
     if (swscanf_s(m.c_str(), L"color %d %d %d", &r, &g, &b) == 3) {
         p->color = RGB(r, g, b);
         InvalidateRect(p->window, nullptr, TRUE);
@@ -257,6 +326,7 @@ static bool shortcut(Page *p, UINT key) {
     if (key == VK_F5 || (ctrl && !shift && key == 'R')) return p->web->Reload(), true;
     if (ctrl && !shift && key == 'W') return PostMessageW(p->window, WM_CLOSE, 0, 0), true;
     if (ctrl && shift && key == 'D') return load(p, home), true;
+    if (ctrl && shift && key == 'B') return p->web->ExecuteScript(L"onsParts(), 0", nullptr), true;
     if (ctrl && shift && key == 'O') return PostMessageW(p->window, WM_APP, 0, 0), true;
     return false;
 }
@@ -310,6 +380,23 @@ static void set_up(Page *p) {
         Com<ICoreWebView2Deferral> wait;
         a->GetDeferral(wait.out());
         open_page("", !sized, sized ? SIZE{std::max<LONG>(w, 400), std::max<LONG>(h, 400)} : SIZE{}, {a, wait});
+    }).p, &t);
+    if (auto w4 = p->web.as<ICoreWebView2_4>()) w4->add_DownloadStarting(on<ICoreWebView2DownloadStartingEventHandler>([p](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *a) {
+        if (p->sending.empty()) return;
+        std::filesystem::path file = outbox() / std::to_wstring(GetTickCount64()) / std::exchange(p->sending, L"");
+        std::error_code e;
+        std::filesystem::create_directories(file.parent_path(), e);
+        a->put_ResultFilePath(file.c_str());
+        a->put_Handled(TRUE);
+        Com<ICoreWebView2DownloadOperation> download;
+        a->get_DownloadOperation(download.out());
+        EventRegistrationToken t;
+        download->add_StateChanged(on<ICoreWebView2StateChangedEventHandler>([p, file](ICoreWebView2DownloadOperation *d, IUnknown *) {
+            COREWEBVIEW2_DOWNLOAD_STATE state;
+            d->get_State(&state);
+            if (state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED) open_in_slicer(p, file);
+            if (state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED) PostMessageW(p->window, WM_APP + 3, 0, 0);
+        }).p, &t);
     }).p, &t);
     p->web->add_WindowCloseRequested(on<ICoreWebView2WindowCloseRequestedEventHandler>([p](ICoreWebView2 *, IUnknown *) { PostMessageW(p->window, WM_CLOSE, 0, 0); }).p, &t);
     p->web->add_ProcessFailed(on<ICoreWebView2ProcessFailedEventHandler>([p](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *a) {
@@ -421,7 +508,15 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         SetTimer(w, 1, 2000, nullptr); // In case the web view never answers.
         keep_sign_in(p, [w] { PostMessageW(w, WM_TIMER, 1, 0); });
         return 0;
-    case WM_TIMER: DestroyWindow(w); return 0;
+    case WM_APP + 2:
+        if (slicer().empty()) tell(w, L"Install Bambu Studio to send parts to it.");
+        else send_part(p);
+        return 0;
+    case WM_APP + 3: tell(w, L"Onshape couldn\u2019t export this part."); return 0;
+    case WM_TIMER:
+        if (a == 1) DestroyWindow(w);
+        else KillTimer(w, a), empty_outbox();
+        return 0;
     case WM_ENDSESSION: if (a) remember(p); return 0;
     case WM_NCDESTROY:
         SetWindowLongPtrW(w, GWLP_USERDATA, 0);
@@ -447,6 +542,7 @@ void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *, size_t, 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
     home.assign((const char *)home_url, home_len);
+    empty_outbox();
 
     HINSTANCE me = GetModuleHandleW(nullptr);
     WNDCLASSEXW c = {};

@@ -8,6 +8,8 @@ uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size
 bool ons_is_cad(const uint8_t *url, size_t len);
 bool ons_resumable(const uint8_t *url, size_t len);
 bool ons_is_sign_in(const uint8_t *url, size_t len);
+bool ons_is_stl(const uint8_t *url, size_t len);
+uint64_t ons_file_name(const uint8_t *part, size_t part_len, uint8_t *out, size_t out_len);
 bool ons_keeps(const uint8_t *domain, size_t len);
 
 enum { HERE, WINDOW, BROWSER, NOWHERE };
@@ -32,6 +34,11 @@ static uint32_t place(NSURL *url, NSURL *page, bool clicked, bool new_window, bo
 }
 
 static NSString *text(const uint8_t *s, size_t n) { return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding]; }
+
+static NSURL *slicer(void) { return [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"com.bambulab.bambu-studio"]; }
+
+// Parts on their way to the slicer. Emptied at launch, and five minutes after each send.
+static NSURL *outbox(void) { return [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"Onshape Parts"] isDirectory:YES]; }
 
 // The saved sign-in, in the user's Keychain.
 static NSDictionary *keychain_item(void) {
@@ -81,6 +88,8 @@ static void save_sign_in(NSArray<NSString *> *pair) {
 @property NSMapTable<WKDownload *, NSURL *> *saving;
 @property NSArray<NSString *> *typed; // An email and password that have not proved right yet.
 @property NSDate *tried;
+@property WKDownload *sending; // The part being fetched for the slicer, and its name.
+@property NSString *sendingName;
 @end
 
 @interface App : NSObject <NSApplicationDelegate>
@@ -186,6 +195,51 @@ static App *app;
     if ([message.name isEqual:@"signin"]) return [self signIn:message.body];
     if ([message.body isEqual:@"drag"] && _web.press && NSEvent.pressedMouseButtons & 1) [_window performWindowDragWithEvent:_web.press];
     if ([message.body isEqual:@"zoom"]) [_window performZoom:nil];
+    if ([message.body hasPrefix:@"parts "]) [self chooseFrom:[message.body substringFromIndex:6]];
+}
+
+// To the slicer
+
+- (void)sendToSlicer:(id)s { (void)s; [_web evaluateJavaScript:@"onsParts(), 0" completionHandler:nil]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return item.action != @selector(sendToSlicer:) || (slicer() && ons_resumable(BYTES(address(_web.URL)))); }
+
+- (void)chooseFrom:(NSString *)list {
+    NSMutableArray<NSArray<NSString *> *> *parts = [NSMutableArray new];
+    for (NSString *line in [list componentsSeparatedByString:@"\n"]) {
+        NSArray *part = [line componentsSeparatedByString:@"\t"];
+        if (part.count == 2) [parts addObject:part];
+    }
+    if (!parts.count) return (void)[[self ask:@"Open a Part Studio with a part in it first." cancel:false] beginSheetModalForWindow:_window completionHandler:nil];
+    if (parts.count == 1) return [self sendPart:parts[0]];
+    NSMenu *menu = [NSMenu new];
+    for (NSArray *part in parts) {
+        NSMenuItem *item = [menu addItemWithTitle:part[0] action:@selector(sendChosen:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = part;
+        if (part == parts[0]) [menu addItem:NSMenuItem.separatorItem];
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+}
+
+- (void)sendChosen:(NSMenuItem *)item { [self sendPart:item.representedObject]; }
+
+- (void)sendPart:(NSArray<NSString *> *)part {
+    NSURL *url = [NSURL URLWithString:part[1]];
+    if (!ons_is_stl(BYTES(address(url)))) return;
+    uint8_t name[512];
+    _sendingName = text(name, ons_file_name(BYTES(part[0]), name, sizeof name));
+    if (!_sendingName.length) _sendingName = @"Part.stl";
+    [_web startDownloadUsingRequest:[NSURLRequest requestWithURL:url] completionHandler:^(WKDownload *download) {
+        self.sending = download;
+        download.delegate = self;
+    }];
+}
+
+- (void)openInSlicer:(NSURL *)file {
+    [NSWorkspace.sharedWorkspace openURLs:@[ file ] withApplicationAtURL:slicer() configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [NSFileManager.defaultManager removeItemAtURL:file.URLByDeletingLastPathComponent error:nil];
+    });
 }
 
 - (void)signIn:(NSString *)message {
@@ -315,8 +369,21 @@ static App *app;
 - (void)webView:(WKWebView *)web navigationResponse:(WKNavigationResponse *)response didBecomeDownload:(WKDownload *)download { (void)web, (void)response; download.delegate = self; }
 
 - (void)download:(WKDownload *)download decideDestinationUsingResponse:(NSURLResponse *)response suggestedFilename:(NSString *)name completionHandler:(void (^)(NSURL *))done {
-    (void)response;
     NSFileManager *files = NSFileManager.defaultManager;
+    if (download == _sending) {
+        // An error page is not a part.
+        bool good = ![response isKindOfClass:NSHTTPURLResponse.class] || ((NSHTTPURLResponse *)response).statusCode == 200;
+        if (!good) {
+            _sending = nil;
+            [[self ask:@"Onshape couldn’t export this part." cancel:false] beginSheetModalForWindow:_window completionHandler:nil];
+            return done(nil);
+        }
+        NSURL *own = [outbox() URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        [files createDirectoryAtURL:own withIntermediateDirectories:YES attributes:nil error:nil];
+        NSURL *part = [own URLByAppendingPathComponent:_sendingName];
+        [_saving setObject:part forKey:download];
+        return done(part);
+    }
     NSURL *folder = [files URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
     name = name.lastPathComponent;
     NSURL *to = [folder URLByAppendingPathComponent:name];
@@ -330,8 +397,13 @@ static App *app;
 }
 
 - (void)downloadDidFinish:(WKDownload *)download {
-    // Bounces the Downloads stack in the Dock.
     NSURL *to = [_saving objectForKey:download];
+    if (download == _sending) {
+        _sending = nil;
+        [_saving removeObjectForKey:download];
+        return [self openInSlicer:to];
+    }
+    // Bounces the Downloads stack in the Dock.
     [NSDistributedNotificationCenter.defaultCenter postNotificationName:@"com.apple.DownloadFileFinished" object:to.path];
     [_saving removeObjectForKey:download];
     [self closeIfOnlyADownload];
@@ -340,6 +412,8 @@ static App *app;
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)data {
     (void)data;
     [_saving removeObjectForKey:download];
+    if (download == _sending) _sending = nil;
+    if (error.code == NSURLErrorCancelled) return;
     NSAlert *alert = [NSAlert alertWithError:error];
     [alert beginSheetModalForWindow:_window completionHandler:nil];
 }
@@ -373,6 +447,7 @@ static App *app;
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     (void)n;
     [self trimCache];
+    [NSFileManager.defaultManager removeItemAtURL:outbox() error:nil];
     NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:@"Last"] ?: @"";
     [self open:ons_resumable(BYTES(last)) ? [NSURL URLWithString:last] : _home];
     [NSApp activate];

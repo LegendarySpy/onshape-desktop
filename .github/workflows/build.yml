@@ -1,0 +1,120 @@
+name: Build
+
+# Tests and builds both apps on every push. Pushing a tag like v1.0 also publishes them as a release.
+# The Mac app is signed and notarized when the APPLE_ secrets are set.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood and rsvg-convert
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          brew install --quiet librsvg
+      - name: Test
+        run: blood test
+      - name: Import the certificate
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          [ -n "$APPLE_CERTIFICATE" ] || { echo "::notice::No certificate, so the Mac app is not signed for other Macs."; exit 0; }
+          keychain="$RUNNER_TEMP/build.keychain"
+          password=$(uuidgen)
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -t 3600 -u "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/certificate.p12"
+      - name: Build
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          case "$GITHUB_REF" in refs/tags/v*) export VERSION="${GITHUB_REF_NAME#v}" ;; esac
+          tools/build.sh
+          ditto -c -k --keepParent build/Onshape.app build/Onshape-mac.zip
+          [ -n "$APPLE_PASSWORD" ] || exit 0
+          xcrun notarytool submit build/Onshape-mac.zip --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+          xcrun stapler staple build/Onshape.app
+          ditto -c -k --keepParent build/Onshape.app build/Onshape-mac.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac
+          path: build/Onshape-mac.zip
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood and WebView2
+        run: |
+          version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
+          cd "$RUNNER_TEMP"
+          zip="blood-$version-windows-x86_64.zip"
+          for f in "$zip" SHA256SUMS.txt; do curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$version/$f"; done
+          grep " \*\?$zip\$" SHA256SUMS.txt | sha256sum -c -
+          7z x -y -oblood "$zip" > /dev/null
+          cygpath -w "$(dirname "$(find "$PWD/blood" -name blood.exe | head -1)")" >> "$GITHUB_PATH"
+          curl -fsSL -o webview2.zip https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4443.33/microsoft.web.webview2.1.0.4443.33.nupkg
+          7z x -y -owebview2 webview2.zip > /dev/null
+      - name: Find the Windows SDK
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
+            if ($_ -match '^INCLUDE=(.*)') { "INCLUDE=$($Matches[1]);$env:RUNNER_TEMP\webview2\build\native\include" >> $env:GITHUB_ENV }
+            if ($_ -match '^LIB=(.*)') { "LIB=$($Matches[1]);$env:RUNNER_TEMP\webview2\build\native\x64" >> $env:GITHUB_ENV }
+          }
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Test and build
+        run: |
+          tools/favicon.sh
+          magick build/favicon.png -background none -define icon:auto-resize=256,128,64,48,32,24,16 app/onshape.ico
+          case "$GITHUB_REF" in refs/tags/v*) sed -i "s/version: \".*\"/version: \"${GITHUB_REF_NAME#v}\"/" app/package.blood ;; esac
+          blood test
+          blood build onshape.main -o build/Onshape.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: build/Onshape.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Onshape-mac.zip Onshape.exe --repo "$GITHUB_REPOSITORY" --title "${GITHUB_REF_NAME#v}" --generate-notes

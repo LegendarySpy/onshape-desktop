@@ -6,6 +6,22 @@ R"JS(
   const send = m => windows ? chrome.webview.postMessage(m) : webkit.messageHandlers.shell.postMessage(m);
   const BAR = 'nav.navbar.fixed-top', EMPTY = '.navbar-document-and-workspace-names';
 
+  // Tells the app the open Part Studio's solid parts, one per line as name, tab, STL address, with
+  // all of them together first.
+  window.onsParts = async () => {
+    let lines = [];
+    try {
+      const [, d, kind, w, e] = location.pathname.match(/^\/documents\/(\w+)\/([wvm])\/(\w+)\/e\/(\w+)/);
+      const at = `d/${d}/${kind}/${w}/e/${e}`, found = await fetch(`/api/parts/${at}`);
+      const parts = (await found.json()).filter(p => p.bodyType === 'solid' && !p.isHidden);
+      // Fine enough that round parts print round.
+      const line = (name, ids) => name.replace(/\s+/g, ' ') + `\t${location.origin}/api/partstudios/${at}/stl?` + new URLSearchParams({ mode: 'binary', units: 'millimeter', grouping: true, angleTolerance: 0.05, chordTolerance: 0.00002, partIds: ids.join() });
+      lines = parts.map(p => line(p.name, [p.partId]));
+      if (lines.length > 1) lines.unshift(line('All Parts', parts.map(p => p.partId)));
+    } catch {} // Not a Part Studio.
+    send('parts ' + lines.join('\n'));
+  };
+
   const css = new CSSStyleSheet();
   // The page stays put when a scroll runs past its end. Lists inside it still scroll.
   css.replaceSync('html, body { overscroll-behavior: none !important; }' + (windows ? `

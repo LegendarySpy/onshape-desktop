@@ -47,3 +47,14 @@ test "the password only goes to Onshape's sign-in page" {
     assert !is_sign_in(DOC) && !is_sign_in("https://evil.net/signin") && !is_sign_in("http://cad.onshape.com/signin")
     assert !is_sign_in("https://evil.net/?https://cad.onshape.com/signin") && !is_sign_in("https://forum.onshape.com/signin")
 }
+
+test "only a Part Studio's STL is fetched for the slicer" {
+    assert is_stl("https://cad.onshape.com/api/partstudios/d/a/w/b/e/c/stl?mode=binary")
+    assert !is_stl("https://cad.onshape.com/api/partstudios/d/a/../../users/stl?x") && !is_stl("https://evil.net/api/partstudios/d/a/stl?x")
+    assert !is_stl("https://cad.onshape.com/api/users/session")
+}
+
+test "part names become safe file names" {
+    assert file_name("Lid") == "Lid.stl" && file_name("1/4\" bolt: long") == "1-4- bolt- long.stl"
+    assert file_name("../x") == "Part.stl" && file_name("  ") == "Part.stl" && file_name("Größe 2") == "Größe 2.stl"
+}

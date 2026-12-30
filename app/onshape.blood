@@ -46,6 +46,22 @@ pub fn is_sign_in(url: str) -> bool {
     is_cad(url) && (path.starts_with("/signin") || path.starts_with("/c/signin"))
 }
 
+/// Whether an address is a Part Studio's STL, the only thing that is fetched to be sent to a slicer.
+pub fn is_stl(url: str) -> bool {
+    let path = parse(url).path
+    is_cad(url) && path.starts_with("/api/partstudios/d/") && path.contains("/stl?") && !path.contains("..")
+}
+
+/// A part's name as a file name that every system accepts.
+pub fn file_name(part: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(part) {
+        if b < 32 || b is '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' { out.push('-') } else { out.push(b) }
+    }
+    let name = std.text.from_utf8_lossy(out).trim().clone()
+    if name.is_empty() || name.starts_with(".") { "Part.stl" } else { "$name.stl" }
+}
+
 pub enum Place { Here, Window, Browser, Nowhere }
 
 /// Where a link opens. Signing in may pass through a school's or company's own site, so nothing
@@ -82,6 +98,18 @@ pub fn resumable_bytes(url: [u8]) -> bool { resumable(lossy(url)) }
 @export("ons_is_sign_in")
 pub fn is_sign_in_bytes(url: [u8]) -> bool { is_sign_in(lossy(url)) }
 
+@export("ons_is_stl")
+pub fn is_stl_bytes(url: [u8]) -> bool { is_stl(lossy(url)) }
+
+/// Writes the file name into `out` and returns its length, or 0 when it does not fit.
+@export("ons_file_name")
+pub fn file_name_bytes(part: [u8], mut out: [u8]) -> u64 {
+    let name = file_name(lossy(part))
+    if name.len() > out.len() { return 0 }
+    for i in 0..name.len() { out[i] = name.byte(i) }
+    name.len()
+}
+
 @export("ons_keeps")
 pub fn keeps_bytes(domain: [u8]) -> bool { keeps(lossy(domain)) }
 
@@ -103,6 +131,7 @@ fn menus() -> Vec<Menu> {
         Menu { title: "File", items: [
             Item { title: "Documents", action: "goHome:", key: "D" }
             Item { title: "Open Copied Link", action: "openCopiedLink:", key: "O" }, line()
+            Item { title: "Send to Bambu Studio", action: "sendToSlicer:", key: "B" }, line()
             Item { title: "Close", action: "performClose:", key: "w" }
         ] }
         Menu { title: "Edit", items: [

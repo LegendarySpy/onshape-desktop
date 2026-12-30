@@ -10,7 +10,7 @@ Package {
         macos: Link {
             c_sources: ["mac.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "WebKit"]
+            frameworks: ["AppKit", "Security", "WebKit"]
         }
         windows: Link {
             c_sources: ["win.cpp"]

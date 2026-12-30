@@ -5,6 +5,7 @@
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wincred.h>
 #include <WebView2.h>
 #include <algorithm>
 #include <cstdint>
@@ -27,6 +28,7 @@ extern "C" {
 uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size_t page_len, bool clicked, bool new_window, bool sized);
 bool ons_is_cad(const uint8_t *url, size_t len);
 bool ons_resumable(const uint8_t *url, size_t len);
+bool ons_is_sign_in(const uint8_t *url, size_t len);
 bool ons_keeps(const uint8_t *domain, size_t len);
 void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit);
 }
@@ -35,6 +37,10 @@ enum { HERE, WINDOW, BROWSER, NOWHERE };
 
 static const char SHELL[] =
 #include "shell.js"
+    ;
+
+static const char SIGN_IN[] =
+#include "signin.js"
     ;
 
 static const wchar_t CLASS[] = L"OnshapeWindow", KEY[] = L"Software\\Onshape App";
@@ -110,6 +116,8 @@ struct Page {
     Com<ICoreWebView2> web;
     COLORREF color = RGB(255, 255, 255);
     bool main = true, closing = false;
+    std::wstring typed; // An email and password, as JSON, that have not proved right yet.
+    ULONGLONG tried = 0;
 };
 
 static Com<ICoreWebView2Environment> env;
@@ -171,6 +179,51 @@ static void remember(Page *p) {
     if (GetWindowPlacement(p->window, &at)) RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Window", REG_BINARY, &at, sizeof at);
 }
 
+// The saved sign-in, in the user's Credential Manager.
+static std::wstring saved_sign_in() {
+    PCREDENTIALW c = nullptr;
+    if (!CredReadW(KEY, CRED_TYPE_GENERIC, 0, &c)) return L"";
+    std::wstring pair((const wchar_t *)c->CredentialBlob, c->CredentialBlobSize / sizeof(wchar_t));
+    CredFree(c);
+    return pair;
+}
+
+static void save_sign_in(const std::wstring &pair) {
+    CREDENTIALW c = {};
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = (LPWSTR)KEY;
+    c.UserName = (LPWSTR)L"Onshape";
+    c.CredentialBlob = (LPBYTE)pair.data();
+    c.CredentialBlobSize = (DWORD)(pair.size() * sizeof(wchar_t));
+    c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    CredWriteW(&c, 0);
+}
+
+static bool offer_to_save(HWND w) {
+    return MessageBoxW(w, L"Stay signed in?\n\nOnshape signs you out every few hours. Save your password in Credential Manager to sign back in automatically.", L"Onshape", MB_YESNO) == IDYES;
+}
+
+// `from` is the page that sent the message, as the web view reports it.
+static void sign_in(Page *p, const std::wstring &m, const std::string &from) {
+    if (!ons_is_cad(bytes(from), from.size())) return;
+    bool on_form = ons_is_sign_in(bytes(from), from.size());
+    if (m == L"sign-in" && on_form) {
+        // Once, so that a changed password is asked for instead of tried again and again.
+        if (p->tried && GetTickCount64() - p->tried < 120000) return;
+        std::wstring pair = saved_sign_in();
+        if (pair.empty()) return;
+        p->tried = GetTickCount64();
+        p->web->ExecuteScript((L"/^https:\\/\\/[^/]+\\.onshape\\.com$/.test(origin) && onsSignIn(..." + pair + L"), 0").c_str(), nullptr);
+    } else if (m.starts_with(L"typed [") && on_form) {
+        p->typed = m.substr(6);
+    } else if (m == L"signed-in" && ons_resumable(bytes(from), from.size())) {
+        if (!p->typed.empty() && p->typed != saved_sign_in()) PostMessageW(p->window, WM_APP + 1, 0, 0);
+        else p->typed.clear();
+    } else if (m == L"signed-out") {
+        CredDeleteW(KEY, CRED_TYPE_GENERIC, 0);
+    }
+}
+
 static void message(Page *p, const std::wstring &m) {
     int r, g, b;
     if (m == L"minimize") ShowWindow(p->window, SW_MINIMIZE);
@@ -217,13 +270,16 @@ static void set_up(Page *p) {
     s->put_IsZoomControlEnabled(FALSE);
     s->put_AreDefaultContextMenusEnabled(FALSE);
     if (auto s3 = s.as<ICoreWebView2Settings3>()) s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
-    if (auto s4 = s.as<ICoreWebView2Settings4>()) s4->put_IsPasswordAutosaveEnabled(TRUE);
+    if (auto s4 = s.as<ICoreWebView2Settings4>()) s4->put_IsPasswordAutosaveEnabled(FALSE);
     if (auto s6 = s.as<ICoreWebView2Settings6>()) s6->put_IsSwipeNavigationEnabled(FALSE);
     if (auto s9 = s.as<ICoreWebView2Settings9>()) s9->put_IsNonClientRegionSupportEnabled(TRUE);
 
     p->web->AddScriptToExecuteOnDocumentCreated(wide(SHELL).c_str(), nullptr);
+    p->web->AddScriptToExecuteOnDocumentCreated(wide(SIGN_IN).c_str(), nullptr);
     p->web->add_WebMessageReceived(on<ICoreWebView2WebMessageReceivedEventHandler>([p](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) {
-        message(p, string_of(a, &ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString));
+        std::wstring m = string_of(a, &ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString);
+        message(p, m);
+        sign_in(p, m, narrow(string_of(a, &ICoreWebView2WebMessageReceivedEventArgs::get_Source)));
     }).p, &t);
     p->web->add_DocumentTitleChanged(on<ICoreWebView2DocumentTitleChangedEventHandler>([p](ICoreWebView2 *w, IUnknown *) {
         std::wstring title = string_of(w, &ICoreWebView2::get_DocumentTitle);
@@ -352,6 +408,11 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     case WM_SETFOCUS: if (p->control) p->control->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); return 0;
     case WM_ACTIVATE: if (LOWORD(a) == WA_INACTIVE && p->web && !p->closing) keep_sign_in(p, [] {}); break;
     case WM_APP: open_copied_link(w); return 0;
+    case WM_APP + 1: {
+        std::wstring pair = std::exchange(p->typed, L"");
+        if (!pair.empty() && offer_to_save(w)) save_sign_in(pair);
+        return 0;
+    }
     case WM_CLOSE:
         if (p->closing) return 0;
         p->closing = true;

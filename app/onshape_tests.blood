@@ -41,3 +41,9 @@ test "launch returns to documents, never to sign-in" {
 test "only Onshape's sign-in is kept" {
     assert keeps(".onshape.com") && keeps("cad.onshape.com") && !keeps("accounts.google.com") && !keeps("notonshape.com")
 }
+
+test "the password only goes to Onshape's sign-in page" {
+    assert is_sign_in(SIGN_IN) && is_sign_in("https://acme.onshape.com/c/signin?page=2")
+    assert !is_sign_in(DOC) && !is_sign_in("https://evil.net/signin") && !is_sign_in("http://cad.onshape.com/signin")
+    assert !is_sign_in("https://evil.net/?https://cad.onshape.com/signin") && !is_sign_in("https://forum.onshape.com/signin")
+}

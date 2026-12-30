@@ -1,11 +1,13 @@
 // The parts of the app that macOS only offers to Objective-C: windows, menus and the web view.
 // Choices about where pages go are made in onshape.blood.
 #import <AppKit/AppKit.h>
+#import <Security/Security.h>
 #import <WebKit/WebKit.h>
 
 uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size_t page_len, bool clicked, bool new_window, bool sized);
 bool ons_is_cad(const uint8_t *url, size_t len);
 bool ons_resumable(const uint8_t *url, size_t len);
+bool ons_is_sign_in(const uint8_t *url, size_t len);
 bool ons_keeps(const uint8_t *domain, size_t len);
 
 enum { HERE, WINDOW, BROWSER, NOWHERE };
@@ -15,6 +17,9 @@ static const CGFloat BAR = 40;
 
 static const char SHELL[] =
 #include "shell.js"
+    ;
+static const char SIGN_IN[] =
+#include "signin.js"
     ;
 
 #define BYTES(s) (const uint8_t *)(s).UTF8String, strlen((s).UTF8String)
@@ -27,6 +32,30 @@ static uint32_t place(NSURL *url, NSURL *page, bool clicked, bool new_window, bo
 }
 
 static NSString *text(const uint8_t *s, size_t n) { return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding]; }
+
+// The saved sign-in, in the user's Keychain.
+static NSDictionary *keychain_item(void) {
+    return @{ (id)kSecClass : (id)kSecClassInternetPassword, (id)kSecAttrServer : @"cad.onshape.com", (id)kSecAttrLabel : @"Onshape app" };
+}
+
+static NSArray<NSString *> *saved_sign_in(void) {
+    NSMutableDictionary *ask = keychain_item().mutableCopy;
+    ask[(id)kSecReturnAttributes] = ask[(id)kSecReturnData] = @YES;
+    CFTypeRef found = NULL;
+    if (SecItemCopyMatching((CFDictionaryRef)ask, &found) != errSecSuccess) return nil;
+    NSDictionary *item = CFBridgingRelease(found);
+    NSString *password = [[NSString alloc] initWithData:item[(id)kSecValueData] encoding:NSUTF8StringEncoding];
+    return item[(id)kSecAttrAccount] && password ? @[ item[(id)kSecAttrAccount], password ] : nil;
+}
+
+static void save_sign_in(NSArray<NSString *> *pair) {
+    SecItemDelete((CFDictionaryRef)keychain_item());
+    if (!pair) return;
+    NSMutableDictionary *item = keychain_item().mutableCopy;
+    item[(id)kSecAttrAccount] = pair[0];
+    item[(id)kSecValueData] = [pair[1] dataUsingEncoding:NSUTF8StringEncoding];
+    SecItemAdd((CFDictionaryRef)item, NULL);
+}
 
 // A web view without the browser items in its right-click menu.
 @interface Web : WKWebView
@@ -50,6 +79,8 @@ static NSString *text(const uint8_t *s, size_t n) { return [[NSString alloc] ini
 @property NSWindow *window;
 @property Web *web;
 @property NSMapTable<WKDownload *, NSURL *> *saving;
+@property NSArray<NSString *> *typed; // An email and password that have not proved right yet.
+@property NSDate *tried;
 @end
 
 @interface App : NSObject <NSApplicationDelegate>
@@ -74,9 +105,17 @@ static App *app;
     config.userContentController = [WKUserContentController new];
     [config.userContentController addScriptMessageHandler:self name:@"shell"];
     [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:@(SHELL) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    // Kept apart from the page's own scripts, which cannot reach it.
+    WKContentWorld *apart = [WKContentWorld worldWithName:@"signin"];
+    [config.userContentController addScriptMessageHandler:self contentWorld:apart name:@"signin"];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:@(SIGN_IN) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES inContentWorld:apart]];
     _web = [[Web alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height) configuration:config];
     _web.navigationDelegate = self;
     _web.UIDelegate = self;
+    // Stops the whole page, toolbar included, from bouncing past its ends. The switch is not public,
+    // so it is skipped if a macOS update removes it. shell.js asks for the same in CSS.
+    SEL bounce = NSSelectorFromString(@"_setRubberBandingEnabled:");
+    if ([_web respondsToSelector:bounce]) ((void (*)(id, SEL, NSUInteger))[_web methodForSelector:bounce])(_web, bounce, 0);
     _window = [[NSWindow alloc] initWithContentRect:_web.frame
                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
                                             backing:NSBackingStoreBuffered
@@ -143,8 +182,40 @@ static App *app;
 
 - (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)c;
+    if (![message.body isKindOfClass:NSString.class]) return;
+    if ([message.name isEqual:@"signin"]) return [self signIn:message.body];
     if ([message.body isEqual:@"drag"] && _web.press && NSEvent.pressedMouseButtons & 1) [_window performWindowDragWithEvent:_web.press];
     if ([message.body isEqual:@"zoom"]) [_window performZoom:nil];
+}
+
+- (void)signIn:(NSString *)message {
+    if (!is_cad(_web.URL)) return;
+    bool on_form = ons_is_sign_in(BYTES(address(_web.URL)));
+    if ([message isEqual:@"sign-in"] && on_form) {
+        // Once, so that a changed password is asked for instead of tried again and again.
+        NSArray *saved = _tried && _tried.timeIntervalSinceNow > -120 ? nil : saved_sign_in();
+        if (!saved) return;
+        _tried = [NSDate now];
+        [_web callAsyncJavaScript:@"await onsSignIn(name, password)" arguments:@{ @"name" : saved[0], @"password" : saved[1] } inFrame:nil inContentWorld:[WKContentWorld worldWithName:@"signin"] completionHandler:nil];
+    } else if ([message hasPrefix:@"typed "] && on_form) {
+        NSArray *pair = [NSJSONSerialization JSONObjectWithData:[[message substringFromIndex:6] dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+        if ([pair isKindOfClass:NSArray.class] && pair.count == 2) _typed = pair;
+    } else if ([message isEqual:@"signed-in"] && ons_resumable(BYTES(address(_web.URL)))) {
+        NSArray *pair = _typed;
+        _typed = nil;
+        if (pair && ![pair isEqual:saved_sign_in()]) [self offerToSave:pair];
+    } else if ([message isEqual:@"signed-out"]) {
+        save_sign_in(nil);
+    }
+}
+
+- (void)offerToSave:(NSArray<NSString *> *)pair {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Stay signed in?";
+    alert.informativeText = @"Onshape signs you out every few hours. Save your password in Keychain to sign back in automatically.";
+    [alert addButtonWithTitle:@"Stay Signed In"];
+    [alert addButtonWithTitle:@"Not Now"];
+    [alert beginSheetModalForWindow:_window completionHandler:^(NSModalResponse r) { if (r == NSAlertFirstButtonReturn) save_sign_in(pair); }];
 }
 
 - (void)goHome:(id)s { (void)s; [self load:app.home]; }

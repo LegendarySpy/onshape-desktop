@@ -7,7 +7,8 @@ R"JS(
   const BAR = 'nav.navbar.fixed-top', EMPTY = '.navbar-document-and-workspace-names';
 
   const css = new CSSStyleSheet();
-  css.replaceSync(windows ? `
+  // The page stays put when a scroll runs past its end. Lists inside it still scroll.
+  css.replaceSync('html, body { overscroll-behavior: none !important; }' + (windows ? `
     ${BAR} { padding-right: 138px !important; app-region: drag; }
     ${BAR} > *, ${BAR} ${EMPTY} > * { app-region: no-drag; }
     ${BAR} ${EMPTY} { app-region: drag; }
@@ -17,7 +18,7 @@ R"JS(
     #ons-buttons div { width: 46px; display: grid; place-items: center; font: 10px "Segoe Fluent Icons", "Segoe MDL2 Assets"; user-select: none; }
     #ons-buttons div:hover { background: rgb(128 128 128 / .22); }
     #ons-buttons div:last-child:hover { background: #c42b1c; color: #fff; }`
-  : `html:not(.ons-full) ${BAR} { padding-left: 76px !important; }`);
+  : `html:not(.ons-full) ${BAR} { padding-left: 76px !important; }`));
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, css];
 
   if (!windows) {

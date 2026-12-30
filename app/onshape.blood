@@ -40,6 +40,12 @@ pub fn is_cad(url: str) -> bool {
 /// Whether a page is a place to come back to at the next launch.
 pub fn resumable(url: str) -> bool { is_cad(url) && parse(url).path.starts_with("/documents") }
 
+/// Whether a page is Onshape's sign-in form, the only one that is ever given the saved password.
+pub fn is_sign_in(url: str) -> bool {
+    let path = parse(url).path
+    is_cad(url) && (path.starts_with("/signin") || path.starts_with("/c/signin"))
+}
+
 pub enum Place { Here, Window, Browser, Nowhere }
 
 /// Where a link opens. Signing in may pass through a school's or company's own site, so nothing
@@ -72,6 +78,9 @@ pub fn is_cad_bytes(url: [u8]) -> bool { is_cad(lossy(url)) }
 
 @export("ons_resumable")
 pub fn resumable_bytes(url: [u8]) -> bool { resumable(lossy(url)) }
+
+@export("ons_is_sign_in")
+pub fn is_sign_in_bytes(url: [u8]) -> bool { is_sign_in(lossy(url)) }
 
 @export("ons_keeps")
 pub fn keeps_bytes(domain: [u8]) -> bool { keeps(lossy(domain)) }

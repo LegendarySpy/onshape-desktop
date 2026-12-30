@@ -64,8 +64,13 @@ jobs:
         with:
           name: mac
           path: build/Onshape-mac.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: icon
+          path: app/onshape.ico
 
   windows:
+    needs: mac # For the icon.
     runs-on: windows-2022
     timeout-minutes: 30
     defaults:
@@ -73,6 +78,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: icon
+          path: app
       - name: Install Blood and WebView2
         run: |
           version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
@@ -95,8 +104,6 @@ jobs:
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
       - name: Test and build
         run: |
-          tools/favicon.sh
-          magick build/favicon.png -background none -define icon:auto-resize=256,128,64,48,32,24,16 app/onshape.ico
           case "$GITHUB_REF" in refs/tags/v*) sed -i "s/version: \".*\"/version: \"${GITHUB_REF_NAME#v}\"/" app/package.blood ;; esac
           blood test
           blood build onshape.main -o build/Onshape.exe

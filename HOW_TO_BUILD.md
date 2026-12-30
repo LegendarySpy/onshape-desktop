@@ -26,4 +26,4 @@ tools/build-windows.sh
 
 The app ends up in `build/Onshape.exe`.
 
-To build on Windows itself, follow the steps in [build.yml](.github/workflows/build.yml).
+To build on Windows itself, follow the steps in [build.yml](.github/workflows/build.yml). The icon, `app/onshape.ico`, still has to be made on a Mac with `tools/icon.sh`.

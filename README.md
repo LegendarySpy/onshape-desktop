@@ -1,14 +1,22 @@
-# Onshape for Mac and Windows
+# Onshape Desktop
 
-Onshape in its own window, using the web view built into the system. Written in [Blood](https://github.com/anomalyco/blood) 0.0.27.
+An unofficial desktop app for Onshape on Mac and Windows, written in [Blood](https://github.com/anomalyco/blood).
 
-- `app/onshape.blood`: what stays in the app, what is remembered, and the Mac's menus
-- `app/shell.js`: turns Onshape's toolbar into the title bar
-- `app/mac.m`, `app/win.cpp`: the window and web view on each system
+## Features
 
-Both build on a Mac, with Onshape's current favicon as the icon:
+- Native UI
+- Remembers your sign-in (optional)
 
-- `tools/build.sh` makes `build/Onshape.app`
-- `tools/build-windows.sh` makes `build/Onshape.exe`
+## Integrations
 
-`blood test` runs the tests.
+- **Bambu Studio:** send parts straight to it with Cmd+Shift+B, or Ctrl+Shift+B on Windows
+
+## Requirements
+
+An Onshape account and an internet connection.
+
+To build it yourself, see [How to build](HOW_TO_BUILD.md).
+
+## License
+
+MIT. Not made or endorsed by Onshape or PTC. Onshape's name and logo belong to them.

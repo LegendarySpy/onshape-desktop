@@ -1,43 +1,80 @@
-/// What the app decides. `mac.m` only does what macOS needs Objective-C for.
+/// What the app decides, the same on every system. `mac.m` and `win.cpp` only do what macOS and
+/// Windows need native code for, and `shell.js` fits Onshape's own toolbar to the window.
 namespace onshape
 
 pub const HOME: str = "https://cad.onshape.com/documents"
 
-/// The cached page files are cleared at launch when they pass this many bytes.
+/// The cached page files are kept under this many bytes.
 pub const CACHE_LIMIT: u64 = 300_000_000
 
-extern service Mac {
+extern service Host {
     fn run(home: [u8], menus: [u8], cache_limit: u64) = "ons_run"
 }
 
-/// Onshape's public pages, which belong in the browser.
-fn public_site(host: str) -> bool {
+struct Url { scheme: str, host: str, path: str }
+
+fn parse(url: str) -> Url {
+    let colon = try { url.find(":")? } catch { NotFound => return Url { scheme: "", host: "", path: "" } }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if !url[colon..url.len()].starts_with("://") { return Url { scheme, host: "", path: "" } }
+    let start = colon + 3
+    let end = start
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let host = std.text.ascii_lower_str(url[start..end].clone())
+    Url { scheme, host, path: url[end..url.len()].clone() }
+}
+
+/// Whether a host is the CAD app: cad.onshape.com or a company's own address, not the public site.
+fn cad_host(host: str) -> bool {
     match host {
-        "onshape.com" | "www.onshape.com" | "learn.onshape.com" | "forum.onshape.com" | "status.onshape.com" => true
-        _ => false
+        "www.onshape.com" | "learn.onshape.com" | "forum.onshape.com" | "status.onshape.com" => false
+        _ => host.ends_with(".onshape.com") && !host.contains("@") && !host.contains(":")
     }
 }
 
-/// Whether a host is the CAD app itself: cad.onshape.com or a company's own address.
-pub fn is_cad(host: str) -> bool { host.ends_with(".onshape.com") && !public_site(host) }
-
-pub enum Place { Here, NewTab, Browser }
-
-/// Where a page opens. Redirects and forms stay, because signing in through a school or company
-/// passes through its own site, and so do sized pop-ups, which are sign-in windows.
-pub fn place(host: str, clicked: bool, new_window: bool, sized: bool) -> Place {
-    if new_window { return if is_cad(host) || sized || host == "" { .NewTab } else { .Browser } }
-    if clicked && host != "" && !is_cad(host) { .Browser } else { .Here }
+pub fn is_cad(url: str) -> bool {
+    let u = parse(url)
+    u.scheme == "https" && cad_host(u.host)
 }
 
+/// Whether a page is a place to come back to at the next launch.
+pub fn resumable(url: str) -> bool { is_cad(url) && parse(url).path.starts_with("/documents") }
+
+pub enum Place { Here, Window, Browser, Nowhere }
+
+/// Where a link opens. Signing in may pass through a school's or company's own site, so nothing
+/// leaves the app until that is over. Pop-ups that ask for a size are sign-in windows.
+pub fn place(url: str, page: str, clicked: bool, new_window: bool, sized: bool) -> Place {
+    let scheme = parse(url).scheme
+    match scheme {
+        "" | "about" | "blob" | "data" => return if new_window { .Window } else { .Here }
+        "http" | "https" => ()
+        "mailto" => return .Browser
+        _ => return .Nowhere
+    }
+    if is_cad(url) { return if new_window { .Window } else { .Here } }
+    if new_window { return if sized { .Window } else { .Browser } }
+    if clicked && resumable(page) { .Browser } else { .Here }
+}
+
+/// Whether a cookie's site is Onshape's, so that its sign-in is kept after the app closes.
+pub fn keeps(domain: str) -> bool { domain == "onshape.com" || domain.ends_with(".onshape.com") }
+
+fn lossy(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
 @export("ons_place")
-pub fn place_code(host: [u8], clicked: bool, new_window: bool, sized: bool) -> u32 {
-    let name = std.text.from_utf8_lossy(host)
-    match place(name, clicked, new_window, sized) { .Here => 0, .NewTab => 1, .Browser => 2 }
+pub fn place_code(url: [u8], page: [u8], clicked: bool, new_window: bool, sized: bool) -> u32 {
+    match place(lossy(url), lossy(page), clicked, new_window, sized) { .Here => 0, .Window => 1, .Browser => 2, .Nowhere => 3 }
 }
 
 @export("ons_is_cad")
-pub fn is_cad_host(host: [u8]) -> bool { is_cad(std.text.from_utf8_lossy(host)) }
+pub fn is_cad_bytes(url: [u8]) -> bool { is_cad(lossy(url)) }
+
+@export("ons_resumable")
+pub fn resumable_bytes(url: [u8]) -> bool { resumable(lossy(url)) }
+
+@export("ons_keeps")
+pub fn keeps_bytes(domain: [u8]) -> bool { keeps(lossy(domain)) }
 
 struct Item { title: str, action: str = "", key: str = "" }
 
@@ -45,7 +82,7 @@ struct Menu { title: str, items: Vec<Item> }
 
 fn line() -> Item { Item { title: "-" } }
 
-/// A capital key also needs Shift. Every key needs Command.
+/// The Mac's menu bar. A capital key also needs Shift. Every key needs Command.
 fn menus() -> Vec<Menu> {
     [
         Menu { title: "Onshape", items: [
@@ -55,11 +92,8 @@ fn menus() -> Vec<Menu> {
             Item { title: "Quit Onshape", action: "terminate:", key: "q" }
         ] }
         Menu { title: "File", items: [
-            Item { title: "New Tab", action: "newWindowForTab:", key: "t" }
-            Item { title: "New Window", action: "openNewWindow:", key: "n" }
+            Item { title: "Documents", action: "goHome:", key: "D" }
             Item { title: "Open Copied Link", action: "openCopiedLink:", key: "O" }, line()
-            Item { title: "Copy Link", action: "copyLink:", key: "C" }
-            Item { title: "Open in Browser", action: "openInBrowser:" }, line()
             Item { title: "Close", action: "performClose:", key: "w" }
         ] }
         Menu { title: "Edit", items: [
@@ -70,14 +104,7 @@ fn menus() -> Vec<Menu> {
             Item { title: "Paste", action: "paste:", key: "v" }
             Item { title: "Select All", action: "selectAll:", key: "a" }
         ] }
-        Menu { title: "View", items: [
-            Item { title: "Reload", action: "reloadPage:", key: "r" }
-            Item { title: "Back", action: "goBack:", key: "[" }
-            Item { title: "Forward", action: "goForward:", key: "]" }, line()
-            Item { title: "Actual Size", action: "zoomReset:", key: "0" }
-            Item { title: "Zoom In", action: "zoomIn:", key: "=" }
-            Item { title: "Zoom Out", action: "zoomOut:", key: "-" }
-        ] }
+        Menu { title: "View", items: [Item { title: "Reload", action: "reloadPage:", key: "r" }] }
         Menu { title: "Window", items: [
             Item { title: "Minimize", action: "performMiniaturize:", key: "m" }
             Item { title: "Zoom", action: "performZoom:" }
@@ -96,5 +123,5 @@ pub fn menu_text() -> str {
 }
 
 pub fn main() {
-    provide { Mac } { Mac.run(HOME, menu_text(), CACHE_LIMIT) }
+    provide { Host } { Host.run(HOME, menu_text(), CACHE_LIMIT) }
 }

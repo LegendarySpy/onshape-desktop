@@ -1,0 +1,422 @@
+// The parts of the app that Windows needs native code for: the window and Edge's web view, which is
+// part of Windows. Choices about where pages go are made in onshape.blood.
+#include <windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <WebView2.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <utility>
+
+#pragma comment(lib, "user32")
+#pragma comment(lib, "gdi32")
+#pragma comment(lib, "advapi32")
+#pragma comment(lib, "dwmapi")
+#pragma comment(lib, "ole32")
+#pragma comment(lib, "shell32")
+#pragma comment(lib, "version")
+#pragma comment(lib, "WebView2LoaderStatic")
+#pragma comment(linker, "/subsystem:windows /entry:mainCRTStartup")
+
+extern "C" {
+uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size_t page_len, bool clicked, bool new_window, bool sized);
+bool ons_is_cad(const uint8_t *url, size_t len);
+bool ons_resumable(const uint8_t *url, size_t len);
+bool ons_keeps(const uint8_t *domain, size_t len);
+void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit);
+}
+
+enum { HERE, WINDOW, BROWSER, NOWHERE };
+
+static const char SHELL[] =
+#include "shell.js"
+    ;
+
+static const wchar_t CLASS[] = L"OnshapeWindow", KEY[] = L"Software\\Onshape App";
+
+static std::wstring wide(const std::string &s) {
+    std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), (int)w.size());
+    return w;
+}
+
+static std::string narrow(const std::wstring &w) {
+    std::string s(WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr);
+    return s;
+}
+
+static const uint8_t *bytes(const std::string &s) { return (const uint8_t *)s.data(); }
+
+// COM, kept small: a counted pointer and a way to pass a lambda as an event handler.
+template <class T> struct Com {
+    T *p = nullptr;
+    Com() = default;
+    Com(T *raw) : p(raw) { if (p) p->AddRef(); }
+    Com(const Com &o) : Com(o.p) {}
+    Com(Com &&o) : p(std::exchange(o.p, nullptr)) {}
+    Com &operator=(Com o) { std::swap(p, o.p); return *this; }
+    ~Com() { if (p) p->Release(); }
+    T *operator->() const { return p; }
+    T **out() { *this = Com(); return &p; }
+    explicit operator bool() const { return p; }
+    template <class U> Com<U> as() const { Com<U> u; if (p) p->QueryInterface(__uuidof(U), (void **)u.out()); return u; }
+};
+
+template <class I, class F, class... A> struct Handler final : I {
+    F f;
+    ULONG count = 0;
+    explicit Handler(F f) : f(std::move(f)) {}
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++count; }
+    ULONG STDMETHODCALLTYPE Release() override { ULONG n = --count; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
+        bool ok = id == __uuidof(IUnknown) || id == __uuidof(I);
+        *out = ok ? this : nullptr;
+        if (ok) AddRef();
+        return ok ? S_OK : E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(A... a) override { f(a...); return S_OK; }
+};
+
+template <class I, class F, class... A> Com<I> make(F f, HRESULT (STDMETHODCALLTYPE I::*)(A...)) { return Com<I>(new Handler<I, F, A...>(std::move(f))); }
+template <class I, class F> Com<I> on(F f) { return make<I>(std::move(f), &I::Invoke); }
+
+template <class T, class F> std::wstring string_of(T *from, F get) {
+    LPWSTR s = nullptr;
+    std::wstring out;
+    if (SUCCEEDED((from->*get)(&s)) && s) out = s;
+    CoTaskMemFree(s);
+    return out;
+}
+
+static std::wstring setting(const wchar_t *name) {
+    wchar_t buf[2048];
+    DWORD size = sizeof buf;
+    return RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_SZ, nullptr, buf, &size) ? L"" : buf;
+}
+
+static void set_setting(const wchar_t *name, const std::wstring &value) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, REG_SZ, value.c_str(), (DWORD)((value.size() + 1) * sizeof(wchar_t)));
+}
+
+struct Page {
+    HWND window = nullptr;
+    Com<ICoreWebView2Controller> control;
+    Com<ICoreWebView2> web;
+    COLORREF color = RGB(255, 255, 255);
+    bool main = true, closing = false;
+};
+
+static Com<ICoreWebView2Environment> env;
+static std::string home;
+static int open_windows = 0;
+
+static std::wstring address(Page *p) { return p->web ? string_of(p->web.p, &ICoreWebView2::get_Source) : L""; }
+static void open_outside(const std::wstring &url) { ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+static int scaled(HWND w, int n) { return MulDiv(n, GetDpiForWindow(w), 96); }
+
+// A strip above the page, in the page's color, that resizes the window from its top edge.
+static int grip(HWND w) { return IsZoomed(w) ? 0 : scaled(w, 4); }
+
+static void fit(Page *p) {
+    if (!p->control) return;
+    RECT r;
+    GetClientRect(p->window, &r);
+    r.top += grip(p->window);
+    p->control->put_Bounds(r);
+    p->control->put_IsVisible(!IsIconic(p->window));
+    p->web->ExecuteScript(IsZoomed(p->window) ? L"window.onsMaximized?.(true)" : L"window.onsMaximized?.(false)", nullptr);
+}
+
+static void load(Page *p, const std::string &url) { if (p->web) p->web->Navigate(wide(url).c_str()); }
+
+// The web view forgets a sign-in that has no end date when the app closes. This gives Onshape's
+// one, so it lasts until Onshape itself ends it or the user signs out.
+template <class F> static void keep_sign_in(Page *p, F done) {
+    Com<ICoreWebView2CookieManager> jar;
+    if (auto w = p->web.as<ICoreWebView2_2>()) w->get_CookieManager(jar.out());
+    if (!jar) return done();
+    HRESULT asked = jar->GetCookies(nullptr, on<ICoreWebView2GetCookiesCompletedHandler>([jar, done](HRESULT, ICoreWebView2CookieList *list) {
+        UINT n = 0;
+        if (list) list->get_Count(&n);
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        double seconds = (double)(((uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime) / 10000000 - 11644473600ull);
+        for (UINT i = 0; i < n; i++) {
+            Com<ICoreWebView2Cookie> c;
+            BOOL session = FALSE;
+            if (FAILED(list->GetValueAtIndex(i, c.out())) || FAILED(c->get_IsSession(&session)) || !session) continue;
+            std::string domain = narrow(string_of(c.p, &ICoreWebView2Cookie::get_Domain));
+            if (!ons_keeps(bytes(domain), domain.size())) continue;
+            c->put_Expires(seconds + 180 * 86400);
+            jar->AddOrUpdateCookie(c.p);
+        }
+        done();
+    }).p);
+    if (FAILED(asked)) done();
+}
+
+static void remember(Page *p) {
+    std::wstring url = address(p);
+    std::string u = narrow(url);
+    if (ons_resumable(bytes(u), u.size())) set_setting(L"Last", url);
+    if (!p->main) return;
+    WINDOWPLACEMENT at = {};
+    at.length = sizeof at;
+    if (GetWindowPlacement(p->window, &at)) RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Window", REG_BINARY, &at, sizeof at);
+}
+
+static void message(Page *p, const std::wstring &m) {
+    int r, g, b;
+    if (m == L"minimize") ShowWindow(p->window, SW_MINIMIZE);
+    if (m == L"maximize") ShowWindow(p->window, IsZoomed(p->window) ? SW_RESTORE : SW_MAXIMIZE);
+    if (m == L"close") PostMessageW(p->window, WM_CLOSE, 0, 0);
+    if (m == L"ready") fit(p);
+    if (swscanf_s(m.c_str(), L"color %d %d %d", &r, &g, &b) == 3) {
+        p->color = RGB(r, g, b);
+        InvalidateRect(p->window, nullptr, TRUE);
+    }
+}
+
+static Page *open_page(const std::string &url, bool main, SIZE size, std::pair<Com<ICoreWebView2NewWindowRequestedEventArgs>, Com<ICoreWebView2Deferral>> asked = {});
+
+static void open_copied_link(HWND w) {
+    if (!OpenClipboard(w)) return;
+    std::wstring text;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto s = (const wchar_t *)GlobalLock(h)) text = s;
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    text.erase(0, text.find_first_not_of(L" \r\n\t"));
+    text.erase(text.find_last_not_of(L" \r\n\t") + 1);
+    std::string url = narrow(text);
+    if (ons_is_cad(bytes(url), url.size())) open_page(url, true, {});
+}
+
+static bool shortcut(Page *p, UINT key) {
+    bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+    if (key == VK_F5 || (ctrl && !shift && key == 'R')) return p->web->Reload(), true;
+    if (ctrl && !shift && key == 'W') return PostMessageW(p->window, WM_CLOSE, 0, 0), true;
+    if (ctrl && shift && key == 'D') return load(p, home), true;
+    if (ctrl && shift && key == 'O') return PostMessageW(p->window, WM_APP, 0, 0), true;
+    return false;
+}
+
+static void set_up(Page *p) {
+    EventRegistrationToken t;
+    Com<ICoreWebView2Settings> s;
+    p->web->get_Settings(s.out());
+    s->put_AreDevToolsEnabled(FALSE);
+    s->put_IsStatusBarEnabled(FALSE);
+    s->put_IsZoomControlEnabled(FALSE);
+    s->put_AreDefaultContextMenusEnabled(FALSE);
+    if (auto s3 = s.as<ICoreWebView2Settings3>()) s3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+    if (auto s4 = s.as<ICoreWebView2Settings4>()) s4->put_IsPasswordAutosaveEnabled(TRUE);
+    if (auto s6 = s.as<ICoreWebView2Settings6>()) s6->put_IsSwipeNavigationEnabled(FALSE);
+    if (auto s9 = s.as<ICoreWebView2Settings9>()) s9->put_IsNonClientRegionSupportEnabled(TRUE);
+
+    p->web->AddScriptToExecuteOnDocumentCreated(wide(SHELL).c_str(), nullptr);
+    p->web->add_WebMessageReceived(on<ICoreWebView2WebMessageReceivedEventHandler>([p](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *a) {
+        message(p, string_of(a, &ICoreWebView2WebMessageReceivedEventArgs::TryGetWebMessageAsString));
+    }).p, &t);
+    p->web->add_DocumentTitleChanged(on<ICoreWebView2DocumentTitleChangedEventHandler>([p](ICoreWebView2 *w, IUnknown *) {
+        std::wstring title = string_of(w, &ICoreWebView2::get_DocumentTitle);
+        SetWindowTextW(p->window, title.empty() ? L"Onshape" : title.c_str());
+    }).p, &t);
+    p->web->add_NavigationStarting(on<ICoreWebView2NavigationStartingEventHandler>([p](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *a) {
+        std::wstring to = string_of(a, &ICoreWebView2NavigationStartingEventArgs::get_Uri);
+        std::string url = narrow(to), page = narrow(address(p));
+        BOOL user = FALSE, redirected = FALSE;
+        a->get_IsUserInitiated(&user);
+        a->get_IsRedirected(&redirected);
+        uint32_t where = ons_place(bytes(url), url.size(), bytes(page), page.size(), user && !redirected, false, false);
+        if (where == BROWSER) open_outside(to);
+        if (where != HERE) a->put_Cancel(TRUE);
+    }).p, &t);
+    p->web->add_NewWindowRequested(on<ICoreWebView2NewWindowRequestedEventHandler>([p](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *a) {
+        std::wstring to = string_of(a, &ICoreWebView2NewWindowRequestedEventArgs::get_Uri);
+        std::string url = narrow(to), page = narrow(address(p));
+        Com<ICoreWebView2WindowFeatures> f;
+        BOOL sized = FALSE;
+        UINT32 w = 0, h = 0;
+        a->get_WindowFeatures(f.out());
+        if (f) f->get_HasSize(&sized), f->get_Width(&w), f->get_Height(&h);
+        uint32_t where = ons_place(bytes(url), url.size(), bytes(page), page.size(), false, true, sized);
+        a->put_Handled(TRUE);
+        if (where == BROWSER) open_outside(to);
+        if (where != WINDOW) return;
+        Com<ICoreWebView2Deferral> wait;
+        a->GetDeferral(wait.out());
+        open_page("", !sized, sized ? SIZE{std::max<LONG>(w, 400), std::max<LONG>(h, 400)} : SIZE{}, {a, wait});
+    }).p, &t);
+    p->web->add_WindowCloseRequested(on<ICoreWebView2WindowCloseRequestedEventHandler>([p](ICoreWebView2 *, IUnknown *) { PostMessageW(p->window, WM_CLOSE, 0, 0); }).p, &t);
+    p->web->add_ProcessFailed(on<ICoreWebView2ProcessFailedEventHandler>([p](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *a) {
+        COREWEBVIEW2_PROCESS_FAILED_KIND kind;
+        if (SUCCEEDED(a->get_ProcessFailedKind(&kind)) && kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) p->web->Reload();
+    }).p, &t);
+    p->control->add_AcceleratorKeyPressed(on<ICoreWebView2AcceleratorKeyPressedEventHandler>([p](ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *a) {
+        COREWEBVIEW2_KEY_EVENT_KIND kind;
+        UINT key;
+        a->get_KeyEventKind(&kind);
+        a->get_VirtualKey(&key);
+        if (kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && shortcut(p, key)) a->put_Handled(TRUE);
+    }).p, &t);
+}
+
+static Page *open_page(const std::string &url, bool main, SIZE size, std::pair<Com<ICoreWebView2NewWindowRequestedEventArgs>, Com<ICoreWebView2Deferral>> asked) {
+    Page *p = new Page;
+    p->main = main;
+    UINT dpi = GetDpiForSystem();
+    if (!size.cx) size = {1440, 900};
+    p->window = CreateWindowExW(0, CLASS, L"Onshape", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, MulDiv(size.cx, dpi, 96), MulDiv(size.cy, dpi, 96), nullptr, nullptr, GetModuleHandleW(nullptr), p);
+    open_windows++;
+    WINDOWPLACEMENT at = {};
+    DWORD n = sizeof at;
+    if (main && open_windows == 1 && !RegGetValueW(HKEY_CURRENT_USER, KEY, L"Window", RRF_RT_REG_BINARY, nullptr, &at, &n) && n == sizeof at) {
+        if (at.showCmd != SW_SHOWMAXIMIZED) at.showCmd = SW_SHOWNORMAL;
+        SetWindowPlacement(p->window, &at);
+    } else {
+        ShowWindow(p->window, SW_SHOW);
+    }
+    env->CreateCoreWebView2Controller(p->window, on<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([p, url, asked](HRESULT, ICoreWebView2Controller *made) {
+        if (!made || p->closing) {
+            if (asked.second) asked.second->Complete();
+            return;
+        }
+        p->control = Com(made);
+        made->get_CoreWebView2(p->web.out());
+        set_up(p);
+        fit(p);
+        if (asked.first) {
+            asked.first->put_NewWindow(p->web.p);
+            asked.second->Complete();
+        } else {
+            load(p, url);
+        }
+        made->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }).p);
+    return p;
+}
+
+static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
+    if (m == WM_NCCREATE) SetWindowLongPtrW(w, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)b)->lpCreateParams);
+    Page *p = (Page *)GetWindowLongPtrW(w, GWLP_USERDATA);
+    if (!p) return DefWindowProcW(w, m, a, b);
+    switch (m) {
+    case WM_CREATE: {
+        // Keeps the shadow and rounded corners after the title bar is taken away below.
+        MARGINS edge = {0, 0, 1, 0};
+        DwmExtendFrameIntoClientArea(w, &edge);
+        SetWindowPos(w, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        return 0;
+    }
+    case WM_NCCALCSIZE: {
+        if (!a) break;
+        RECT &r = ((NCCALCSIZE_PARAMS *)b)->rgrc[0];
+        LONG top = r.top;
+        DefWindowProcW(w, m, a, b);
+        UINT dpi = GetDpiForWindow(w);
+        r.top = top + (IsZoomed(w) ? GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) : 0);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        LRESULT hit = DefWindowProcW(w, m, a, b);
+        POINT at = {GET_X_LPARAM(b), GET_Y_LPARAM(b)};
+        ScreenToClient(w, &at);
+        return hit == HTCLIENT && at.y < grip(w) ? HTTOP : hit;
+    }
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(w, &r);
+        HBRUSH brush = CreateSolidBrush(p->color);
+        FillRect((HDC)a, &r, brush);
+        DeleteObject(brush);
+        return 1;
+    }
+    case WM_GETMINMAXINFO:
+        if (p->main) ((MINMAXINFO *)b)->ptMinTrackSize = {scaled(w, 800), scaled(w, 500)};
+        return 0;
+    case WM_DPICHANGED: {
+        RECT *r = (RECT *)b;
+        SetWindowPos(w, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_SIZE: fit(p); return 0;
+    case WM_MOVE: if (p->control) p->control->NotifyParentWindowPositionChanged(); return 0;
+    case WM_SETFOCUS: if (p->control) p->control->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); return 0;
+    case WM_ACTIVATE: if (LOWORD(a) == WA_INACTIVE && p->web && !p->closing) keep_sign_in(p, [] {}); break;
+    case WM_APP: open_copied_link(w); return 0;
+    case WM_CLOSE:
+        if (p->closing) return 0;
+        p->closing = true;
+        remember(p);
+        ShowWindow(w, SW_HIDE);
+        SetTimer(w, 1, 2000, nullptr); // In case the web view never answers.
+        keep_sign_in(p, [w] { PostMessageW(w, WM_TIMER, 1, 0); });
+        return 0;
+    case WM_TIMER: DestroyWindow(w); return 0;
+    case WM_ENDSESSION: if (a) remember(p); return 0;
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(w, GWLP_USERDATA, 0);
+        if (p->control) p->control->Close();
+        // Late web view callbacks may still name this page, so its memory is left to the exit.
+        p->web = {}, p->control = {};
+        if (!--open_windows) PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w, m, a, b);
+}
+
+void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *, size_t, uint64_t cache_limit) {
+    // A second launch brings the first one forward.
+    CreateMutexW(nullptr, FALSE, L"OnshapeApp");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND w = FindWindowW(CLASS, nullptr)) {
+            if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+            SetForegroundWindow(w);
+        }
+        return;
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
+    home.assign((const char *)home_url, home_len);
+
+    HINSTANCE me = GetModuleHandleW(nullptr);
+    WNDCLASSEXW c = {};
+    c.cbSize = sizeof c;
+    c.lpfnWndProc = window_proc;
+    c.hInstance = me;
+    c.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    c.hIcon = LoadIconW(me, MAKEINTRESOURCEW(1));
+    c.lpszClassName = CLASS;
+    RegisterClassExW(&c);
+
+    SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", (L"--disk-cache-size=" + std::to_wstring(cache_limit)).c_str());
+    PWSTR local = nullptr;
+    SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local);
+    std::wstring folder = std::wstring(local ? local : L".") + L"\\Onshape App";
+    CoTaskMemFree(local);
+    HRESULT made = CreateCoreWebView2EnvironmentWithOptions(nullptr, folder.c_str(), nullptr, on<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([](HRESULT, ICoreWebView2Environment *e) {
+        if (!e) return PostQuitMessage(1);
+        env = Com(e);
+        std::string last = narrow(setting(L"Last"));
+        open_page(ons_resumable(bytes(last), last.size()) ? last : home, true, {});
+    }).p);
+    if (FAILED(made)) {
+        MessageBoxW(nullptr, L"Onshape needs Microsoft Edge WebView2, which is part of Windows 11. Install it from microsoft.com and open Onshape again.", L"Onshape", MB_ICONINFORMATION);
+        return;
+    }
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    env = {};
+    CoUninitialize();
+}

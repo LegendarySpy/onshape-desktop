@@ -3,12 +3,18 @@ Package {
     name: "onshape"
     entry: "onshape.main"
     deps: []
+    version: "1.0.0"
+    windows: Windows { icon: "onshape.ico", product: "Onshape", description: "Onshape" }
     ffi: Ffi {
         symbols: ["ons_*"]
         macos: Link {
             c_sources: ["mac.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
             frameworks: ["AppKit", "WebKit"]
+        }
+        windows: Link {
+            c_sources: ["win.cpp"]
+            c_flags: ["-std=c++20", "-Wall", "-Wextra", "-DUNICODE", "-D_UNICODE", "-DNOMINMAX"]
         }
     }
 }

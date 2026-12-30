@@ -17,12 +17,7 @@ sed "s/MINOS/$minos/" tools/Info.plist > "$app/Contents/Info.plist"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/Onshape.iconset"
-# Onshape's current favicon, or the last one fetched when offline. Its server answers missing files
-# with a web page, so the type is checked.
-if curl -fsSL -m 15 -o "$tmp/favicon.png" https://cad.onshape.com/favicon.png && [ "$(file -b --mime-type "$tmp/favicon.png")" = image/png ]; then
-    cp "$tmp/favicon.png" build/favicon.png
-fi
-[ -f build/favicon.png ] || { echo "Could not fetch Onshape's favicon." >&2; exit 1; }
+tools/favicon.sh
 sed "s|FAVICON|$(base64 -i build/favicon.png | tr -d '\n')|" tools/icon.svg > "$tmp/icon.svg"
 for s in 16 32 128 256 512; do
     rsvg-convert -w $s "$tmp/icon.svg" -o "$tmp/Onshape.iconset/icon_${s}x$s.png"

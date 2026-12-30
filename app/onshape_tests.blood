@@ -1,22 +1,43 @@
 namespace onshape
 
-test "documents and company addresses stay in the app" {
-    assert is_cad("cad.onshape.com") && is_cad("acme.onshape.com")
-    assert !is_cad("www.onshape.com") && !is_cad("notonshape.com") && !is_cad("onshape.com.evil.net")
+const DOC: str = "https://cad.onshape.com/documents/abc/w/def"
+const SIGN_IN: str = "https://cad.onshape.com/signin"
+
+test "documents and company addresses are the app" {
+    assert is_cad(DOC) && is_cad("https://acme.onshape.com/documents")
+    assert !is_cad("https://www.onshape.com/en/") && !is_cad("https://notonshape.com/")
+    assert !is_cad("https://onshape.com.evil.net/") && !is_cad("http://cad.onshape.com/")
+    assert !is_cad("https://evil.net/?https://cad.onshape.com/") && !is_cad("https://evil.net#.onshape.com")
 }
 
 test "outside links go to the browser" {
-    assert place("example.com", true, false, false) is .Browser
-    assert place("example.com", false, true, false) is .Browser
-    assert place("forum.onshape.com", true, false, false) is .Browser
+    assert place("https://example.com/", DOC, true, false, false) is .Browser
+    assert place("https://example.com/", DOC, false, true, false) is .Browser
+    assert place("https://forum.onshape.com/", DOC, true, false, false) is .Browser
+    assert place("mailto:a@b.c", DOC, true, false, false) is .Browser
+}
+
+test "pages cannot start other programs" {
+    assert place("file:///etc/passwd", DOC, true, false, false) is .Nowhere
+    assert place("ms-settings:display", DOC, true, true, false) is .Nowhere
 }
 
 test "signing in through another site stays in the app" {
-    assert place("login.school.edu", false, false, false) is .Here
-    assert place("accounts.google.com", false, true, true) is .NewTab
-    assert place("", false, true, false) is .NewTab
+    assert place("https://login.school.edu/", SIGN_IN, true, false, false) is .Here
+    assert place("https://login.school.edu/next", "https://login.school.edu/", true, false, false) is .Here
+    assert place("https://accounts.google.com/", SIGN_IN, false, true, true) is .Window
+    assert place("about:blank", SIGN_IN, false, true, false) is .Window
 }
 
-test "documents opened in a new window become tabs" {
-    assert place("cad.onshape.com", true, true, false) is .NewTab
+test "documents asked for in a new window get a window" {
+    assert place(DOC, DOC, true, true, false) is .Window
+    assert place(DOC, DOC, true, false, false) is .Here
+}
+
+test "launch returns to documents, never to sign-in" {
+    assert resumable(DOC) && !resumable(SIGN_IN) && !resumable("https://evil.net/documents") && !resumable("")
+}
+
+test "only Onshape's sign-in is kept" {
+    assert keeps(".onshape.com") && keeps("cad.onshape.com") && !keeps("accounts.google.com") && !keeps("notonshape.com")
 }

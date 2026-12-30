@@ -3,32 +3,52 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
 
-uint32_t ons_place(const uint8_t *host, size_t len, bool clicked, bool new_window, bool sized);
-bool ons_is_cad(const uint8_t *host, size_t len);
+uint32_t ons_place(const uint8_t *url, size_t url_len, const uint8_t *page, size_t page_len, bool clicked, bool new_window, bool sized);
+bool ons_is_cad(const uint8_t *url, size_t len);
+bool ons_resumable(const uint8_t *url, size_t len);
+bool ons_keeps(const uint8_t *domain, size_t len);
 
-enum { HERE, NEW_TAB, BROWSER };
+enum { HERE, WINDOW, BROWSER, NOWHERE };
 
-static uint32_t place(NSURL *url, bool clicked, bool new_window, bool sized) {
-    NSString *host = url.host.lowercaseString ?: @"";
-    return ons_place((const uint8_t *)host.UTF8String, strlen(host.UTF8String), clicked, new_window, sized);
+// The height of Onshape's toolbar, which the window buttons sit in.
+static const CGFloat BAR = 40;
+
+static const char SHELL[] =
+#include "shell.js"
+    ;
+
+#define BYTES(s) (const uint8_t *)(s).UTF8String, strlen((s).UTF8String)
+
+static NSString *address(NSURL *url) { return url.absoluteString ?: @""; }
+static bool is_cad(NSURL *url) { return ons_is_cad(BYTES(address(url))); }
+
+static uint32_t place(NSURL *url, NSURL *page, bool clicked, bool new_window, bool sized) {
+    return ons_place(BYTES(address(url)), BYTES(address(page)), clicked, new_window, sized);
 }
 
-static bool is_cad(NSURL *url) {
-    NSString *host = url.host.lowercaseString ?: @"";
-    return [url.scheme isEqual:@"https"] && ons_is_cad((const uint8_t *)host.UTF8String, strlen(host.UTF8String));
+static NSString *text(const uint8_t *s, size_t n) { return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding]; }
+
+// A web view without the browser items in its right-click menu.
+@interface Web : WKWebView
+@property NSEvent *press;
+@end
+
+@implementation Web
+- (void)mouseDown:(NSEvent *)e { _press = e; [super mouseDown:e]; }
+- (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)e {
+    [super willOpenMenu:menu withEvent:e];
+    NSArray *drop = @[ @"Reload", @"GoBack", @"GoForward", @"OpenLinkInNewWindow", @"DownloadLinkedFile", @"OpenImageInNewWindow", @"OpenFrameInNewWindow" ];
+    for (NSMenuItem *item in menu.itemArray.copy) {
+        NSString *name = [item.identifier stringByReplacingOccurrencesOfString:@"WKMenuItemIdentifier" withString:@""];
+        if (name && [drop containsObject:name]) [menu removeItem:item];
+    }
 }
+@end
 
-static bool is_web(NSURL *url) { return [@[ @"http", @"https" ] containsObject:url.scheme.lowercaseString ?: @""]; }
-
-static NSString *text(const uint8_t *s, size_t n) {
-    return [[NSString alloc] initWithBytes:s length:n encoding:NSUTF8StringEncoding];
-}
-
-// One tab: a window whose whole content is a web view.
-@interface Page : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate>
+// One window filled by a web view.
+@interface Page : NSObject <NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler>
 @property NSWindow *window;
-@property WKWebView *web;
-@property NSURL *waiting; // Restored tabs load when first shown.
+@property Web *web;
 @property NSMapTable<WKDownload *, NSURL *> *saving;
 @end
 
@@ -37,115 +57,109 @@ static NSString *text(const uint8_t *s, size_t n) {
 @property uint64_t cacheLimit;
 @property NSMutableArray<Page *> *pages;
 @property WKWebViewConfiguration *config;
+- (void)remember:(Page *)page;
 @end
 
 static App *app;
 
-// The color along the top edge of the page. Not public, so it is only used where it exists.
-static NSString *const TOP_COLOR = @"_sampledPageTopColor";
-
 @implementation Page
 
-- (instancetype)initWithConfig:(WKWebViewConfiguration *)config {
+- (instancetype)initWithConfig:(WKWebViewConfiguration *)config size:(NSSize)size {
     self = [super init];
+    bool main = size.width == 0;
+    if (main) size = NSMakeSize(1440, 900);
     _saving = [NSMapTable strongToStrongObjectsMapTable];
-    _web = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 1440, 900) configuration:config];
+    // Each window needs its own script messages; everything else is shared.
+    config = config.copy;
+    config.userContentController = [WKUserContentController new];
+    [config.userContentController addScriptMessageHandler:self name:@"shell"];
+    [config.userContentController addUserScript:[[WKUserScript alloc] initWithSource:@(SHELL) injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES]];
+    _web = [[Web alloc] initWithFrame:NSMakeRect(0, 0, size.width, size.height) configuration:config];
     _web.navigationDelegate = self;
     _web.UIDelegate = self;
     _window = [[NSWindow alloc] initWithContentRect:_web.frame
-                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
     _window.releasedWhenClosed = NO;
     _window.restorable = NO;
-    _window.tabbingMode = NSWindowTabbingModePreferred;
-    _window.tabbingIdentifier = @"page";
-    _window.minSize = NSMakeSize(800, 500);
-    _window.contentView = _web;
-    _window.delegate = self;
-    _window.title = @"Onshape"; // Named in tabs and the Window menu, but not across the top.
     _window.titleVisibility = NSWindowTitleHidden;
     _window.titlebarAppearsTransparent = YES;
-    _window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
-    _window.backgroundColor = NSColor.whiteColor;
+    _window.title = @"Onshape"; // Shown in the Window menu and Mission Control.
+    _window.contentView = _web;
+    _window.delegate = self;
     [_window center];
-    [_window setFrameUsingName:@"Main"];
+    if (main) {
+        _window.minSize = NSMakeSize(800, 500);
+        [_window setFrameUsingName:@"Main"];
+        if (app.pages.count) [_window setFrameTopLeftPoint:[_window cascadeTopLeftFromPoint:NSMakePoint(NSMinX(_window.frame) + 24, NSMaxY(_window.frame) - 24)]];
+        else _window.frameAutosaveName = @"Main";
+    }
     [_web addObserver:self forKeyPath:@"title" options:0 context:NULL];
-    if ([_web respondsToSelector:NSSelectorFromString(TOP_COLOR)]) [_web addObserver:self forKeyPath:TOP_COLOR options:0 context:NULL];
     [app.pages addObject:self];
+    [self placeButtons];
     return self;
 }
 
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     (void)path, (void)object, (void)change, (void)context;
     if (_web.title.length) _window.title = _web.title;
-    // The strip behind the window buttons takes the color of the top of the page.
-    NSColor *top = [_web respondsToSelector:NSSelectorFromString(TOP_COLOR)] ? [_web valueForKey:TOP_COLOR] : nil;
-    _window.backgroundColor = top ?: _web.underPageBackgroundColor;
 }
 
 - (void)load:(NSURL *)url { [_web loadRequest:[NSURLRequest requestWithURL:url]]; }
 
-- (void)windowDidBecomeKey:(NSNotification *)n {
-    (void)n;
-    if (_waiting) [self load:_waiting];
-    _waiting = nil;
-    [_window makeFirstResponder:_web];
+// Centers the window buttons in Onshape's toolbar. macOS puts them back whenever the window resizes.
+- (void)placeButtons {
+    if (_window.styleMask & NSWindowStyleMaskFullScreen) return;
+    NSButton *close = [_window standardWindowButton:NSWindowCloseButton];
+    NSView *bar = close.superview.superview;
+    bar.frame = NSMakeRect(0, NSHeight(_window.frame) - BAR, NSWidth(_window.frame), BAR);
+    CGFloat x = 14;
+    for (NSNumber *kind in @[ @(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton) ]) {
+        NSButton *button = [_window standardWindowButton:kind.unsignedIntegerValue];
+        [button setFrameOrigin:NSMakePoint(x, (BAR - NSHeight(button.frame)) / 2)];
+        x += 20;
+    }
 }
 
-- (void)windowDidResize:(NSNotification *)n { (void)n; [_window saveFrameUsingName:@"Main"]; }
-- (void)windowDidMove:(NSNotification *)n { (void)n; [_window saveFrameUsingName:@"Main"]; }
+- (void)markFullScreen {
+    bool full = _window.styleMask & NSWindowStyleMaskFullScreen;
+    [_web evaluateJavaScript:[NSString stringWithFormat:@"document.documentElement.classList.toggle('ons-full', %s)", full ? "true" : "false"] completionHandler:nil];
+}
+
+- (void)windowDidResize:(NSNotification *)n { (void)n; [self placeButtons]; }
+- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; [self placeButtons]; [_window makeFirstResponder:_web]; }
+- (void)windowDidEnterFullScreen:(NSNotification *)n { (void)n; [self markFullScreen]; }
+- (void)windowDidExitFullScreen:(NSNotification *)n { (void)n; [self placeButtons]; [self markFullScreen]; }
 
 - (void)windowWillClose:(NSNotification *)n {
     (void)n;
+    [app remember:self];
     [_web removeObserver:self forKeyPath:@"title"];
-    if ([_web respondsToSelector:NSSelectorFromString(TOP_COLOR)]) [_web removeObserver:self forKeyPath:TOP_COLOR];
+    [_web.configuration.userContentController removeAllScriptMessageHandlers];
     [_web stopLoading];
     [app.pages removeObject:self];
 }
 
-- (void)newWindowForTab:(id)sender {
-    (void)sender;
-    Page *page = [[Page alloc] initWithConfig:app.config];
-    [page load:app.home];
-    [self addTab:page];
+- (void)userContentController:(WKUserContentController *)c didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)c;
+    if ([message.body isEqual:@"drag"] && _web.press && NSEvent.pressedMouseButtons & 1) [_window performWindowDragWithEvent:_web.press];
+    if ([message.body isEqual:@"zoom"]) [_window performZoom:nil];
 }
 
-- (void)addTab:(Page *)page {
-    [_window addTabbedWindow:page.window ordered:NSWindowAbove];
-    [page.window makeKeyAndOrderFront:nil];
-}
-
+- (void)goHome:(id)s { (void)s; [self load:app.home]; }
 - (void)reloadPage:(id)s { (void)s; _web.URL ? [_web reload] : [self load:app.home]; }
-- (void)goBack:(id)s { [_web goBack:s]; }
-- (void)goForward:(id)s { [_web goForward:s]; }
-- (void)zoomIn:(id)s { (void)s; _web.pageZoom = MIN(_web.pageZoom * 1.1, 3); }
-- (void)zoomOut:(id)s { (void)s; _web.pageZoom = MAX(_web.pageZoom / 1.1, 0.5); }
-- (void)zoomReset:(id)s { (void)s; _web.pageZoom = 1; }
-- (void)openInBrowser:(id)s { (void)s; if (_web.URL) [NSWorkspace.sharedWorkspace openURL:_web.URL]; }
-
-- (void)copyLink:(id)s {
-    (void)s;
-    if (!_web.URL) return;
-    [NSPasteboard.generalPasteboard clearContents];
-    [NSPasteboard.generalPasteboard writeObjects:@[ _web.URL ]];
-}
 
 // Pages
 
 - (void)webView:(WKWebView *)web decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
-    (void)web;
     NSURL *url = action.request.URL;
     if (action.shouldPerformDownload) return decide(WKNavigationActionPolicyDownload);
     // New windows are placed by createWebView below, and frames are the page's own business.
     if (!action.targetFrame.isMainFrame) return decide(WKNavigationActionPolicyAllow);
-    bool clicked = action.navigationType == WKNavigationTypeLinkActivated;
-    bool other_app = !is_web(url) && ![@[ @"about", @"blob", @"data" ] containsObject:url.scheme ?: @""];
-    if (other_app || place(url, clicked, false, false) == BROWSER) {
-        if (clicked) [NSWorkspace.sharedWorkspace openURL:url];
-        return decide(WKNavigationActionPolicyCancel);
-    }
-    decide(WKNavigationActionPolicyAllow);
+    uint32_t to = place(url, web.URL, action.navigationType == WKNavigationTypeLinkActivated, false, false);
+    if (to == BROWSER) [NSWorkspace.sharedWorkspace openURL:url];
+    decide(to == HERE ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
 - (void)webView:(WKWebView *)web decidePolicyForNavigationResponse:(WKNavigationResponse *)response decisionHandler:(void (^)(WKNavigationResponsePolicy))decide {
@@ -157,17 +171,17 @@ static NSString *const TOP_COLOR = @"_sampledPageTopColor";
 }
 
 - (WKWebView *)webView:(WKWebView *)web createWebViewWithConfiguration:(WKWebViewConfiguration *)config forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
-    (void)web;
     NSURL *url = action.request.URL;
-    if (place(url, false, true, features.width != nil) == BROWSER) {
-        if (is_web(url)) [NSWorkspace.sharedWorkspace openURL:url];
-        return nil;
-    }
-    Page *page = [[Page alloc] initWithConfig:config];
-    [self addTab:page];
+    uint32_t to = place(url, web.URL, false, true, features.width != nil);
+    if (to == BROWSER) [NSWorkspace.sharedWorkspace openURL:url];
+    if (to != WINDOW) return nil;
+    NSSize size = features.width ? NSMakeSize(MAX(features.width.doubleValue, 400), MAX(features.height.doubleValue, 400)) : NSZeroSize;
+    Page *page = [[Page alloc] initWithConfig:config size:size];
+    [page.window makeKeyAndOrderFront:nil];
     return page.web;
 }
 
+- (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)nav { (void)web, (void)nav; [self markFullScreen]; }
 - (void)webViewDidClose:(WKWebView *)web { (void)web; [_window close]; }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web { [web reload]; }
 
@@ -259,7 +273,7 @@ static NSString *const TOP_COLOR = @"_sampledPageTopColor";
     [alert beginSheetModalForWindow:_window completionHandler:nil];
 }
 
-// A tab opened just to start a download has nothing to show.
+// A window opened just to start a download has nothing to show.
 - (void)closeIfOnlyADownload {
     if (!_web.backForwardList.currentItem && app.pages.count > 1) [_window close];
 }
@@ -268,32 +282,13 @@ static NSString *const TOP_COLOR = @"_sampledPageTopColor";
 
 @implementation App
 
-- (Page *)open:(NSURL *)url {
-    Page *page = [[Page alloc] initWithConfig:_config];
+- (void)open:(NSURL *)url {
+    Page *page = [[Page alloc] initWithConfig:_config size:NSZeroSize];
     [page load:url];
-    return page;
-}
-
-- (Page *)front {
-    id delegate = NSApp.keyWindow.delegate ?: NSApp.mainWindow.delegate;
-    return [delegate isKindOfClass:Page.class] ? delegate : _pages.lastObject;
-}
-
-- (void)show:(NSURL *)url {
-    Page *front = self.front, *page = [self open:url];
-    front ? [front addTab:page] : [page.window makeKeyAndOrderFront:nil];
-}
-
-- (void)newWindowForTab:(id)sender { (void)sender; [self show:_home]; }
-
-- (void)openNewWindow:(id)sender {
-    (void)sender;
-    Page *page = [self open:_home];
-    page.window.tabbingMode = NSWindowTabbingModeDisallowed;
-    [page.window cascadeTopLeftFromPoint:NSMakePoint(NSMinX(page.window.frame) + 24, NSMaxY(page.window.frame) - 24)];
     [page.window makeKeyAndOrderFront:nil];
-    page.window.tabbingMode = NSWindowTabbingModePreferred;
 }
+
+- (void)goHome:(id)sender { (void)sender; [self open:_home]; }
 
 - (NSURL *)copiedLink {
     NSString *copied = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
@@ -301,52 +296,56 @@ static NSString *const TOP_COLOR = @"_sampledPageTopColor";
     return is_cad(url) ? url : nil;
 }
 
-- (void)openCopiedLink:(id)sender { (void)sender; if (self.copiedLink) [self show:self.copiedLink]; }
+- (void)openCopiedLink:(id)sender { (void)sender; if (self.copiedLink) [self open:self.copiedLink]; }
 - (BOOL)validateMenuItem:(NSMenuItem *)item { return item.action != @selector(openCopiedLink:) || self.copiedLink; }
-
-- (void)application:(NSApplication *)a openURLs:(NSArray<NSURL *> *)urls {
-    (void)a;
-    for (NSURL *url in urls) if (is_cad(url)) [self show:url];
-}
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     (void)n;
     [self trimCache];
-    if (_pages.count) return; // Opened with a link.
-    NSUserDefaults *saved = NSUserDefaults.standardUserDefaults;
-    Page *first = nil;
-    for (NSDictionary *tab in [saved arrayForKey:@"Tabs"]) {
-        NSURL *url = [NSURL URLWithString:tab[@"url"]];
-        if (!is_cad(url)) continue;
-        Page *page = [[Page alloc] initWithConfig:_config];
-        page.waiting = url;
-        page.window.title = tab[@"title"];
-        first ? [_pages[_pages.count - 2].window addTabbedWindow:page.window ordered:NSWindowAbove] : (void)(first = page);
-    }
-    if (!first) first = [self open:_home];
-    NSUInteger at = (NSUInteger)[saved integerForKey:@"Tab"];
-    Page *front = at < _pages.count ? _pages[at] : first;
-    [front.window makeKeyAndOrderFront:nil];
-    if (front.waiting) [front windowDidBecomeKey:n];
+    NSString *last = [NSUserDefaults.standardUserDefaults stringForKey:@"Last"] ?: @"";
+    [self open:ons_resumable(BYTES(last)) ? [NSURL URLWithString:last] : _home];
     [NSApp activate];
 }
 
-- (void)applicationWillTerminate:(NSNotification *)n {
-    (void)n;
-    NSMutableArray *tabs = [NSMutableArray new];
-    NSInteger at = 0;
-    Page *front = self.front;
-    NSMutableOrderedSet<NSWindow *> *windows = [NSMutableOrderedSet new];
-    for (Page *p in _pages) [windows addObjectsFromArray:p.window.tabbedWindows ?: @[ p.window ]];
-    for (NSWindow *w in windows) {
-        Page *p = (Page *)w.delegate;
-        NSURL *url = p.waiting ?: p.web.URL;
-        if (!is_cad(url) || [url.path hasPrefix:@"/signin"]) continue;
-        if (p == front) at = (NSInteger)tabs.count;
-        [tabs addObject:@{ @"url" : url.absoluteString, @"title" : w.title }];
-    }
-    [NSUserDefaults.standardUserDefaults setObject:tabs forKey:@"Tabs"];
-    [NSUserDefaults.standardUserDefaults setInteger:at forKey:@"Tab"];
+// The next launch opens where this one ended.
+- (void)remember:(Page *)page {
+    if (ons_resumable(BYTES(address(page.web.URL)))) [NSUserDefaults.standardUserDefaults setObject:address(page.web.URL) forKey:@"Last"];
+}
+
+// WebKit forgets a sign-in that has no end date when the app closes. This gives Onshape's one, so
+// it lasts until Onshape itself ends it or the user signs out.
+- (void)keepSignIn:(void (^)(void))done {
+    WKHTTPCookieStore *store = _config.websiteDataStore.httpCookieStore;
+    [store getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        dispatch_group_t all = dispatch_group_create();
+        for (NSHTTPCookie *cookie in cookies) {
+            if (!cookie.sessionOnly || !ons_keeps(BYTES(cookie.domain))) continue;
+            NSMutableDictionary *kept = cookie.properties.mutableCopy;
+            [kept removeObjectForKey:NSHTTPCookieDiscard];
+            [kept removeObjectForKey:NSHTTPCookieMaximumAge];
+            kept[NSHTTPCookieExpires] = [NSDate dateWithTimeIntervalSinceNow:180 * 86400];
+            if (cookie.HTTPOnly) kept[@"HttpOnly"] = @"TRUE";
+            NSHTTPCookie *made = [NSHTTPCookie cookieWithProperties:kept];
+            if (!made) continue;
+            dispatch_group_enter(all);
+            [store setCookie:made completionHandler:^{ dispatch_group_leave(all); }];
+        }
+        dispatch_group_notify(all, dispatch_get_main_queue(), done);
+    }];
+}
+
+- (void)applicationDidResignActive:(NSNotification *)n { (void)n; [self keepSignIn:^{}]; }
+
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    if (_pages.count) [self remember:[a.mainWindow.delegate isKindOfClass:Page.class] ? (Page *)a.mainWindow.delegate : _pages.lastObject];
+    __block bool replied = false;
+    void (^reply)(void) = ^{
+        if (!replied) [a replyToApplicationShouldTerminate:YES];
+        replied = true;
+    };
+    [self keepSignIn:reply];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), reply);
+    return NSTerminateLater;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)a { (void)a; return YES; }
@@ -408,6 +407,7 @@ static WKWebViewConfiguration *configuration(void) {
 void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        NSWindow.allowsAutomaticWindowTabbing = NO;
         app = [App new];
         app.home = [NSURL URLWithString:text(home, home_len)];
         app.cacheLimit = cache_limit;

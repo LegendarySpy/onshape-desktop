@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds build/Onshape.app, as VERSION or 1.0. Needs Blood 0.0.27 and rsvg-convert.
+# Builds build/Onshape.app, as VERSION or 1.0.0. Needs Blood 0.0.27 and rsvg-convert.
 # Signing with a Developer ID, when there is one, keeps macOS permissions across rebuilds.
 set -eu
 cd "$(dirname "$0")/.."
@@ -12,7 +12,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 mv build/onshape-bin "$app/Contents/MacOS/Onshape"
 minos=$(vtool -show-build "$app/Contents/MacOS/Onshape" | awk '$1 == "minos" { print $2 }')
-sed -e "s/MINOS/$minos/" -e "s/VERSION/${VERSION:-1.0}/" tools/Info.plist > "$app/Contents/Info.plist"
+sed -e "s/MINOS/$minos/" -e "s/VERSION/${VERSION:-1.0.0}/" tools/Info.plist > "$app/Contents/Info.plist"
 
 tools/icon.sh
 cp build/Onshape.icns "$app/Contents/Resources/"

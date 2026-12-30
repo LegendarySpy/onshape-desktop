@@ -1,6 +1,6 @@
 name: Build
 
-# Tests and builds both apps on every push. Pushing a tag like v1.0 also publishes them as a release.
+# Tests and builds both apps on every push. Pushing a tag like v1.0.0 also publishes them as a release.
 # The Mac app is signed and notarized when the APPLE_ secrets are set.
 on:
   push:

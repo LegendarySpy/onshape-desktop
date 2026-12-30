@@ -1,0 +1,100 @@
+/// What the app decides. `mac.m` only does what macOS needs Objective-C for.
+namespace onshape
+
+pub const HOME: str = "https://cad.onshape.com/documents"
+
+/// The cached page files are cleared at launch when they pass this many bytes.
+pub const CACHE_LIMIT: u64 = 300_000_000
+
+extern service Mac {
+    fn run(home: [u8], menus: [u8], cache_limit: u64) = "ons_run"
+}
+
+/// Onshape's public pages, which belong in the browser.
+fn public_site(host: str) -> bool {
+    match host {
+        "onshape.com" | "www.onshape.com" | "learn.onshape.com" | "forum.onshape.com" | "status.onshape.com" => true
+        _ => false
+    }
+}
+
+/// Whether a host is the CAD app itself: cad.onshape.com or a company's own address.
+pub fn is_cad(host: str) -> bool { host.ends_with(".onshape.com") && !public_site(host) }
+
+pub enum Place { Here, NewTab, Browser }
+
+/// Where a page opens. Redirects and forms stay, because signing in through a school or company
+/// passes through its own site, and so do sized pop-ups, which are sign-in windows.
+pub fn place(host: str, clicked: bool, new_window: bool, sized: bool) -> Place {
+    if new_window { return if is_cad(host) || sized || host == "" { .NewTab } else { .Browser } }
+    if clicked && host != "" && !is_cad(host) { .Browser } else { .Here }
+}
+
+@export("ons_place")
+pub fn place_code(host: [u8], clicked: bool, new_window: bool, sized: bool) -> u32 {
+    let name = std.text.from_utf8_lossy(host)
+    match place(name, clicked, new_window, sized) { .Here => 0, .NewTab => 1, .Browser => 2 }
+}
+
+@export("ons_is_cad")
+pub fn is_cad_host(host: [u8]) -> bool { is_cad(std.text.from_utf8_lossy(host)) }
+
+struct Item { title: str, action: str = "", key: str = "" }
+
+struct Menu { title: str, items: Vec<Item> }
+
+fn line() -> Item { Item { title: "-" } }
+
+/// A capital key also needs Shift. Every key needs Command.
+fn menus() -> Vec<Menu> {
+    [
+        Menu { title: "Onshape", items: [
+            Item { title: "About Onshape", action: "orderFrontStandardAboutPanel:" }, line()
+            Item { title: "Hide Onshape", action: "hide:", key: "h" }
+            Item { title: "Show All", action: "unhideAllApplications:" }, line()
+            Item { title: "Quit Onshape", action: "terminate:", key: "q" }
+        ] }
+        Menu { title: "File", items: [
+            Item { title: "New Tab", action: "newWindowForTab:", key: "t" }
+            Item { title: "New Window", action: "openNewWindow:", key: "n" }
+            Item { title: "Open Copied Link", action: "openCopiedLink:", key: "O" }, line()
+            Item { title: "Copy Link", action: "copyLink:", key: "C" }
+            Item { title: "Open in Browser", action: "openInBrowser:" }, line()
+            Item { title: "Close", action: "performClose:", key: "w" }
+        ] }
+        Menu { title: "Edit", items: [
+            Item { title: "Undo", action: "undo:", key: "z" }
+            Item { title: "Redo", action: "redo:", key: "Z" }, line()
+            Item { title: "Cut", action: "cut:", key: "x" }
+            Item { title: "Copy", action: "copy:", key: "c" }
+            Item { title: "Paste", action: "paste:", key: "v" }
+            Item { title: "Select All", action: "selectAll:", key: "a" }
+        ] }
+        Menu { title: "View", items: [
+            Item { title: "Reload", action: "reloadPage:", key: "r" }
+            Item { title: "Back", action: "goBack:", key: "[" }
+            Item { title: "Forward", action: "goForward:", key: "]" }, line()
+            Item { title: "Actual Size", action: "zoomReset:", key: "0" }
+            Item { title: "Zoom In", action: "zoomIn:", key: "=" }
+            Item { title: "Zoom Out", action: "zoomOut:", key: "-" }
+        ] }
+        Menu { title: "Window", items: [
+            Item { title: "Minimize", action: "performMiniaturize:", key: "m" }
+            Item { title: "Zoom", action: "performZoom:" }
+        ] }
+    ]
+}
+
+/// One line per menu or item, with tabs between the parts. Items start with a tab.
+pub fn menu_text() -> str {
+    let out = ""
+    for m in menus() {
+        out.push("${m.title}\n")
+        for i in m.items { out.push("\t${i.title}\t${i.action}\t${i.key}\n") }
+    }
+    out
+}
+
+pub fn main() {
+    provide { Mac } { Mac.run(HOME, menu_text(), CACHE_LIMIT) }
+}

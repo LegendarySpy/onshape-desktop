@@ -1,0 +1,22 @@
+namespace onshape
+
+test "documents and company addresses stay in the app" {
+    assert is_cad("cad.onshape.com") && is_cad("acme.onshape.com")
+    assert !is_cad("www.onshape.com") && !is_cad("notonshape.com") && !is_cad("onshape.com.evil.net")
+}
+
+test "outside links go to the browser" {
+    assert place("example.com", true, false, false) is .Browser
+    assert place("example.com", false, true, false) is .Browser
+    assert place("forum.onshape.com", true, false, false) is .Browser
+}
+
+test "signing in through another site stays in the app" {
+    assert place("login.school.edu", false, false, false) is .Here
+    assert place("accounts.google.com", false, true, true) is .NewTab
+    assert place("", false, true, false) is .NewTab
+}
+
+test "documents opened in a new window become tabs" {
+    assert place("cad.onshape.com", true, true, false) is .NewTab
+}

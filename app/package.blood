@@ -1,0 +1,14 @@
+/// Onshape as a Mac app: `blood build onshape.main`.
+Package {
+    name: "onshape"
+    entry: "onshape.main"
+    deps: []
+    ffi: Ffi {
+        symbols: ["ons_*"]
+        macos: Link {
+            c_sources: ["mac.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["AppKit", "WebKit"]
+        }
+    }
+}

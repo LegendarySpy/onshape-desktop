@@ -5,4 +5,4 @@ Onshape in its own window, using the web view built into macOS. Written in [Bloo
 - `app/onshape.blood`: menus, and which pages stay in the app
 - `app/mac.m`: windows, tabs, exports and the web view
 
-`tools/build.sh` makes `build/Onshape.app`. `blood test` runs the tests.
+`tools/build.sh` makes `build/Onshape.app`, with Onshape's current favicon as the icon. `blood test` runs the tests.

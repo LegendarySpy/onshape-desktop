@@ -41,6 +41,9 @@ static NSString *text(const uint8_t *s, size_t n) {
 
 static App *app;
 
+// The color along the top edge of the page. Not public, so it is only used where it exists.
+static NSString *const TOP_COLOR = @"_sampledPageTopColor";
+
 @implementation Page
 
 - (instancetype)initWithConfig:(WKWebViewConfiguration *)config {
@@ -60,10 +63,15 @@ static App *app;
     _window.minSize = NSMakeSize(800, 500);
     _window.contentView = _web;
     _window.delegate = self;
-    _window.title = @"Onshape";
+    _window.title = @"Onshape"; // Named in tabs and the Window menu, but not across the top.
+    _window.titleVisibility = NSWindowTitleHidden;
+    _window.titlebarAppearsTransparent = YES;
+    _window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+    _window.backgroundColor = NSColor.whiteColor;
     [_window center];
     [_window setFrameUsingName:@"Main"];
     [_web addObserver:self forKeyPath:@"title" options:0 context:NULL];
+    if ([_web respondsToSelector:NSSelectorFromString(TOP_COLOR)]) [_web addObserver:self forKeyPath:TOP_COLOR options:0 context:NULL];
     [app.pages addObject:self];
     return self;
 }
@@ -71,6 +79,9 @@ static App *app;
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     (void)path, (void)object, (void)change, (void)context;
     if (_web.title.length) _window.title = _web.title;
+    // The strip behind the window buttons takes the color of the top of the page.
+    NSColor *top = [_web respondsToSelector:NSSelectorFromString(TOP_COLOR)] ? [_web valueForKey:TOP_COLOR] : nil;
+    _window.backgroundColor = top ?: _web.underPageBackgroundColor;
 }
 
 - (void)load:(NSURL *)url { [_web loadRequest:[NSURLRequest requestWithURL:url]]; }
@@ -88,6 +99,7 @@ static App *app;
 - (void)windowWillClose:(NSNotification *)n {
     (void)n;
     [_web removeObserver:self forKeyPath:@"title"];
+    if ([_web respondsToSelector:NSSelectorFromString(TOP_COLOR)]) [_web removeObserver:self forKeyPath:TOP_COLOR];
     [_web stopLoading];
     [app.pages removeObject:self];
 }

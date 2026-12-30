@@ -7,8 +7,11 @@ pub const HOME: str = "https://cad.onshape.com/documents"
 /// The cached page files are kept under this many bytes.
 pub const CACHE_LIMIT: u64 = 300_000_000
 
+/// Where new versions come from.
+const REPO: str = "LegendarySpy/onshape-desktop"
+
 extern service Host {
-    fn run(home: [u8], menus: [u8], cache_limit: u64) = "ons_run"
+    fn run(home: [u8], repo: [u8], menus: [u8], cache_limit: u64) = "ons_run"
 }
 
 struct Url { scheme: str, host: str, path: str }
@@ -79,6 +82,50 @@ pub fn place(url: str, page: str, clicked: bool, new_window: bool, sized: bool) 
     if clicked && resumable(page) { .Browser } else { .Here }
 }
 
+@derive(std.Json)
+struct Asset { name: str, digest: Option<str>, browser_download_url: str }
+
+@derive(std.Json)
+struct Release { tag_name: str, assets: Vec<Asset> }
+
+pub struct Update { version: str, url: str, sha256: str }
+
+fn numbers(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") {
+        out.push(try { std.num.parse_u64(part)? } catch { _ => return .None })
+    }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+/// Whether `a` is a later version than `b`. Both are three numbers.
+pub fn newer(a: str, b: str) -> bool {
+    let .Some(x) = numbers(a) else { return false }
+    let .Some(y) = numbers(b) else { return false }
+    for i in 0..3 {
+        if x[i] != y[i] { return x[i] > y[i] }
+    }
+    false
+}
+
+/// The file called `name` in GitHub's answer about the latest release, when that release is newer
+/// than `current`. Without GitHub's checksum for it there is nothing to install.
+pub fn update(answer: str, current: str, name: str) -> Option<Update> {
+    let release = try { std.json.decode<Release>(answer)? } catch { _ => return .None }
+    if !release.tag_name.starts_with("v") { return .None }
+    let version = release.tag_name[1..release.tag_name.len()].clone()
+    if !newer(version, current) { return .None }
+    for a in release.assets {
+        let digest = a.digest ?? ""
+        if a.name != name || !digest.starts_with("sha256:") { continue }
+        if !a.browser_download_url.starts_with("https://github.com/$REPO/releases/download/") { continue }
+        return .Some(Update { version, url: a.browser_download_url.clone(), sha256: digest[7..digest.len()].clone() })
+    }
+    .None
+}
+
+pub fn has_sha256(file: [u8], sha256: str) -> bool { std.enc.hex_str(std.crypto.sha256(file)) == sha256 }
+
 /// Whether a cookie's site is Onshape's, so that its sign-in is kept after the app closes.
 pub fn keeps(domain: str) -> bool { domain == "onshape.com" || domain.ends_with(".onshape.com") }
 
@@ -101,14 +148,25 @@ pub fn is_sign_in_bytes(url: [u8]) -> bool { is_sign_in(lossy(url)) }
 @export("ons_is_stl")
 pub fn is_stl_bytes(url: [u8]) -> bool { is_stl(lossy(url)) }
 
-/// Writes the file name into `out` and returns its length, or 0 when it does not fit.
-@export("ons_file_name")
-pub fn file_name_bytes(part: [u8], mut out: [u8]) -> u64 {
-    let name = file_name(lossy(part))
-    if name.len() > out.len() { return 0 }
-    for i in 0..name.len() { out[i] = name.byte(i) }
-    name.len()
+/// Writes `s` into `out` and returns its length, or 0 when it does not fit.
+fn put(s: str, mut out: [u8]) -> u64 {
+    if s.len() > out.len() { return 0 }
+    for i in 0..s.len() { out[i] = s.byte(i) }
+    s.len()
 }
+
+@export("ons_file_name")
+pub fn file_name_bytes(part: [u8], mut out: [u8]) -> u64 { put(file_name(lossy(part)), mut out) }
+
+/// Writes the update's version, address and SHA-256 on a line each, or nothing when there is none.
+@export("ons_update")
+pub fn update_bytes(answer: [u8], current: [u8], name: [u8], mut out: [u8]) -> u64 {
+    let .Some(u) = update(lossy(answer), lossy(current), lossy(name)) else { return 0 }
+    put("${u.version}\n${u.url}\n${u.sha256}", mut out)
+}
+
+@export("ons_has_sha256")
+pub fn has_sha256_bytes(file: [u8], sha256: [u8]) -> bool { has_sha256(file, lossy(sha256)) }
 
 @export("ons_keeps")
 pub fn keeps_bytes(domain: [u8]) -> bool { keeps(lossy(domain)) }
@@ -123,7 +181,7 @@ fn line() -> Item { Item { title: "-" } }
 fn menus() -> Vec<Menu> {
     [
         Menu { title: "Onshape", items: [
-            Item { title: "About Onshape", action: "orderFrontStandardAboutPanel:" }, line()
+            Item { title: "About Onshape", action: "about:" }, line()
             Item { title: "Hide Onshape", action: "hide:", key: "h" }
             Item { title: "Show All", action: "unhideAllApplications:" }, line()
             Item { title: "Quit Onshape", action: "terminate:", key: "q" }
@@ -161,5 +219,5 @@ pub fn menu_text() -> str {
 }
 
 pub fn main() {
-    provide { Host } { Host.run(HOME, menu_text(), CACHE_LIMIT) }
+    provide { Host } { Host.run(HOME, REPO, menu_text(), CACHE_LIMIT) }
 }

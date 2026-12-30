@@ -22,6 +22,23 @@ R"JS(
     send('parts ' + lines.join('\n'));
   };
 
+  // Onshape drops the connection when it has been idle, and asks for a click to get it back. Coming
+  // back to it is enough here. Until then it stays idle, as Onshape wants.
+  let at = '', clicked = -Infinity;
+  const back = e => {
+    if (!e.isTrusted) return;
+    if (e.type === 'mousemove') {
+      // The page also reports moves when something changes under a mouse that is lying still.
+      const was = at;
+      at = e.screenX + ' ' + e.screenY;
+      if (!was || was === at) return;
+    }
+    if (performance.now() - clicked < 15000) return;
+    const link = [...document.querySelectorAll('.osx-message-bubble-link')].find(l => /reconnect/i.test(l.textContent));
+    if (link) clicked = performance.now(), link.click();
+  };
+  for (const type of ['mousemove', 'wheel', 'keydown']) addEventListener(type, back, { capture: true, passive: true });
+
   const css = new CSSStyleSheet();
   // The page stays put when a scroll runs past its end. Lists inside it still scroll.
   css.replaceSync('html, body { overscroll-behavior: none !important; }' + (windows ? `

@@ -7,6 +7,8 @@
 
 - Native UI
 - Remembers your sign-in (optional)
+- Reconnects when you come back after a break
+- Updates itself
 
 ## Integrations
 

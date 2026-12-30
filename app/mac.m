@@ -11,6 +11,8 @@ bool ons_is_sign_in(const uint8_t *url, size_t len);
 bool ons_is_stl(const uint8_t *url, size_t len);
 uint64_t ons_file_name(const uint8_t *part, size_t part_len, uint8_t *out, size_t out_len);
 bool ons_keeps(const uint8_t *domain, size_t len);
+uint64_t ons_update(const uint8_t *answer, size_t answer_len, const uint8_t *current, size_t current_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
+bool ons_has_sha256(const uint8_t *file, size_t file_len, const uint8_t *sha256, size_t sha256_len);
 
 enum { HERE, WINDOW, BROWSER, NOWHERE };
 
@@ -94,6 +96,9 @@ static void save_sign_in(NSArray<NSString *> *pair) {
 
 @interface App : NSObject <NSApplicationDelegate>
 @property NSURL *home;
+@property NSString *repo;
+@property NSArray<NSString *> *update; // A newer release's version, address and SHA-256.
+@property NSDate *checked;
 @property uint64_t cacheLimit;
 @property NSMutableArray<Page *> *pages;
 @property WKWebViewConfiguration *config;
@@ -453,6 +458,117 @@ static App *app;
     [NSApp activate];
 }
 
+// Updates
+
+static NSString *version(void) { return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @""; }
+
+- (void)check:(void (^)(bool reached))done {
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", _repo]];
+    NSURLRequest *request = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:5];
+    [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        (void)error;
+        bool reached = data && ((NSHTTPURLResponse *)response).statusCode == 200;
+        uint8_t out[2048];
+        size_t n = reached ? ons_update(data.bytes, data.length, BYTES(version()), BYTES(@"Onshape-mac.zip"), out, sizeof out) : 0;
+        NSArray *found = n ? [text(out, n) componentsSeparatedByString:@"\n"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (reached) self.update = found;
+            [NSApp.mainMenu.itemArray[0].submenu itemAtIndex:0].badge = self.update ? [[NSMenuItemBadge alloc] initWithString:@"Update"] : nil;
+            done(reached);
+        });
+    }] resume];
+}
+
+// Once a day. A new version is brought up once, and stays in About after that.
+- (void)applicationDidBecomeActive:(NSNotification *)n {
+    (void)n;
+    if (_checked && _checked.timeIntervalSinceNow > -86400) return;
+    _checked = [NSDate now];
+    [self check:^(bool reached) {
+        NSUserDefaults *kept = NSUserDefaults.standardUserDefaults;
+        if (!self.update || [self.update[0] isEqual:[kept stringForKey:@"Offered"]]) return;
+        [kept setObject:self.update[0] forKey:@"Offered"];
+        [self showVersion:reached];
+    }];
+}
+
+- (void)about:(id)s { (void)s; [self check:^(bool reached) { [self showVersion:reached]; }]; }
+
+- (void)show:(NSAlert *)alert then:(void (^)(void))first {
+    void (^done)(NSModalResponse) = ^(NSModalResponse r) { if (r == NSAlertFirstButtonReturn) first(); };
+    NSWindow *window = NSApp.mainWindow ?: _pages.lastObject.window;
+    if (window) [alert beginSheetModalForWindow:window completionHandler:done];
+    else done([alert runModal]);
+}
+
+- (void)showVersion:(bool)reached {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Onshape Desktop";
+    if (!_update) {
+        alert.informativeText = [NSString stringWithFormat:@"Version %@\n%@", version(), reached ? @"Up to date" : @"Couldn’t check for updates"];
+        return [self show:alert then:^{}];
+    }
+    alert.informativeText = [NSString stringWithFormat:@"Version %@ is available. You have %@.", _update[0], version()];
+    [alert addButtonWithTitle:@"Update"];
+    [alert addButtonWithTitle:@"Later"];
+    [self show:alert then:^{ [self install]; }];
+}
+
+- (void)install {
+    NSArray<NSString *> *update = _update;
+    [[NSURLSession.sharedSession dataTaskWithURL:[NSURL URLWithString:update[1]] completionHandler:^(NSData *zip, NSURLResponse *response, NSError *error) {
+        (void)response, (void)error;
+        bool done = zip && ons_has_sha256(zip.bytes, zip.length, BYTES(update[2])) && replace_self(zip);
+        dispatch_async(dispatch_get_main_queue(), ^{ done ? [self relaunch] : [self offerDownload]; });
+    }] resume];
+}
+
+// Swaps this app for the one in the zip, if that is signed by the same developer. An app that was
+// built without a developer's signature never matches, and is updated by hand.
+static bool replace_self(NSData *zip) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *here = NSBundle.mainBundle.bundleURL;
+    NSURL *folder = [files URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:here create:YES error:nil];
+    if (!folder) return false;
+    NSURL *packed = [folder URLByAppendingPathComponent:@"Onshape.zip"], *fresh = [folder URLByAppendingPathComponent:@"Onshape.app"];
+    SecCodeRef me = NULL;
+    SecStaticCodeRef mine = NULL, theirs = NULL;
+    SecRequirementRef same = NULL;
+    bool done = [zip writeToURL:packed atomically:NO];
+    if (done) {
+        NSTask *unzip = [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/usr/bin/ditto"] arguments:@[ @"-x", @"-k", packed.path, folder.path ] error:nil terminationHandler:nil];
+        [unzip waitUntilExit];
+        done = unzip && unzip.terminationStatus == 0;
+    }
+    done = done && SecCodeCopySelf(kSecCSDefaultFlags, &me) == errSecSuccess && SecCodeCopyStaticCode(me, kSecCSDefaultFlags, &mine) == errSecSuccess &&
+           SecCodeCopyDesignatedRequirement(mine, kSecCSDefaultFlags, &same) == errSecSuccess &&
+           SecStaticCodeCreateWithPath((__bridge CFURLRef)fresh, kSecCSDefaultFlags, &theirs) == errSecSuccess &&
+           SecStaticCodeCheckValidity(theirs, kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode, same) == errSecSuccess &&
+           [files replaceItemAtURL:here withItemAtURL:fresh backupItemName:nil options:NSFileManagerItemReplacementUsingNewMetadataOnly resultingItemURL:nil error:nil];
+    if (me) CFRelease(me);
+    if (mine) CFRelease(mine);
+    if (theirs) CFRelease(theirs);
+    if (same) CFRelease(same);
+    [files removeItemAtURL:folder error:nil];
+    return done;
+}
+
+- (void)relaunch {
+    NSString *wait = @"while kill -0 $0 2>/dev/null; do sleep 0.1; done; open \"$1\"";
+    [NSTask launchedTaskWithExecutableURL:[NSURL fileURLWithPath:@"/bin/sh"] arguments:@[ @"-c", wait, @(getpid()).stringValue, NSBundle.mainBundle.bundlePath ] error:nil terminationHandler:nil];
+    // Quitting waits for blocks on the main queue, so it cannot start from one.
+    [NSApp performSelector:@selector(terminate:) withObject:nil afterDelay:0];
+}
+
+- (void)offerDownload {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Onshape couldn’t update itself";
+    alert.informativeText = @"You can download the new version instead.";
+    [alert addButtonWithTitle:@"Open Download Page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [self show:alert then:^{ [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/releases/latest", self.repo]]]; }];
+}
+
 // The next launch opens where this one ended.
 - (void)remember:(Page *)page {
     if (ons_resumable(BYTES(address(page.web.URL)))) [NSUserDefaults.standardUserDefaults setObject:address(page.web.URL) forKey:@"Last"];
@@ -550,12 +666,13 @@ static WKWebViewConfiguration *configuration(void) {
     return config;
 }
 
-void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit) {
+void ons_run(const uint8_t *home, size_t home_len, const uint8_t *repo, size_t repo_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         NSWindow.allowsAutomaticWindowTabbing = NO;
         app = [App new];
         app.home = [NSURL URLWithString:text(home, home_len)];
+        app.repo = text(repo, repo_len);
         app.cacheLimit = cache_limit;
         app.pages = [NSMutableArray new];
         app.config = configuration();

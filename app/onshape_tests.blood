@@ -58,3 +58,29 @@ test "part names become safe file names" {
     assert file_name("Lid") == "Lid.stl" && file_name("1/4\" bolt: long") == "1-4- bolt- long.stl"
     assert file_name("../x") == "Part.stl" && file_name("  ") == "Part.stl" && file_name("Größe 2") == "Größe 2.stl"
 }
+
+test "later versions are updates" {
+    assert newer("1.0.2", "1.0.1") && newer("1.10.0", "1.9.9") && newer("2.0.0", "1.99.99")
+    assert !newer("1.0.1", "1.0.1") && !newer("1.0.1", "1.1.0") && !newer("1.1", "1.0.0") && !newer("x.y.z", "1.0.0")
+}
+
+const FILES: str = "https://github.com/LegendarySpy/onshape-desktop/releases/download/v1.2.0"
+
+fn answer(url: str, digest: str) -> str {
+    "{\"id\":7,\"tag_name\":\"v1.2.0\",\"author\":{\"login\":\"x\"},\"assets\":[{\"name\":\"Onshape.exe\",\"size\":5,\"digest\":$digest,\"browser_download_url\":\"$url\"}]}"
+}
+
+test "an update is a newer release's file with a checksum, from this project" {
+    let good = answer("$FILES/Onshape.exe", "\"sha256:ab12\"")
+    let u = update(good, "1.1.9", "Onshape.exe") ?? Update { version: "", url: "", sha256: "" }
+    assert u.version == "1.2.0" && u.url == "$FILES/Onshape.exe" && u.sha256 == "ab12"
+    assert update(good, "1.2.0", "Onshape.exe").is_none() && update(good, "1.1.9", "Onshape-mac.zip").is_none()
+    assert update(answer("$FILES/Onshape.exe", "null"), "1.1.9", "Onshape.exe").is_none()
+    assert update(answer("https://evil.net/Onshape.exe", "\"sha256:ab12\""), "1.1.9", "Onshape.exe").is_none()
+    assert update("<html>", "1.1.9", "Onshape.exe").is_none()
+}
+
+test "a download has to match its checksum" {
+    assert has_sha256(std.bytes.of_str("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert !has_sha256(std.bytes.of_str("abd"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+}

@@ -6,14 +6,18 @@
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <shlobj.h>
+#include <urlmon.h>
 #include <wincred.h>
 #include <WebView2.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -24,6 +28,7 @@
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "shlwapi")
+#pragma comment(lib, "urlmon")
 #pragma comment(lib, "version")
 #pragma comment(lib, "WebView2LoaderStatic")
 #pragma comment(linker, "/subsystem:windows /entry:mainCRTStartup")
@@ -36,7 +41,9 @@ bool ons_is_sign_in(const uint8_t *url, size_t len);
 bool ons_is_stl(const uint8_t *url, size_t len);
 uint64_t ons_file_name(const uint8_t *part, size_t part_len, uint8_t *out, size_t out_len);
 bool ons_keeps(const uint8_t *domain, size_t len);
-void ons_run(const uint8_t *home, size_t home_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit);
+uint64_t ons_update(const uint8_t *answer, size_t answer_len, const uint8_t *current, size_t current_len, const uint8_t *name, size_t name_len, uint8_t *out, size_t out_len);
+bool ons_has_sha256(const uint8_t *file, size_t file_len, const uint8_t *sha256, size_t sha256_len);
+void ons_run(const uint8_t *home, size_t home_len, const uint8_t *repo, size_t repo_len, const uint8_t *menus, size_t menus_len, uint64_t cache_limit);
 }
 
 enum { HERE, WINDOW, BROWSER, NOWHERE };
@@ -289,6 +296,84 @@ static void sign_in(Page *p, const std::wstring &m, const std::string &from) {
     }
 }
 
+// Updates. The slow parts run on their own thread and report to a window.
+struct Update { std::string version, url, sha256; };
+
+static const UINT ABOUT = 0x10;
+static Update update; // Empty when this is the latest version.
+static std::string repo;
+static ULONGLONG checked = 0;
+static bool relaunch = false;
+
+static std::wstring own_path() {
+    wchar_t path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return path;
+}
+
+static std::string version() {
+    std::wstring me = own_path();
+    std::vector<char> info(GetFileVersionInfoSizeW(me.c_str(), nullptr));
+    VS_FIXEDFILEINFO *v;
+    UINT n;
+    if (info.empty() || !GetFileVersionInfoW(me.c_str(), 0, (DWORD)info.size(), info.data()) || !VerQueryValueW(info.data(), L"\\", (void **)&v, &n)) return "";
+    return std::to_string(HIWORD(v->dwProductVersionMS)) + "." + std::to_string(LOWORD(v->dwProductVersionMS)) + "." + std::to_string(HIWORD(v->dwProductVersionLS));
+}
+
+static bool fetch(const std::string &url, const std::wstring &to) { return SUCCEEDED(URLDownloadToFileW(nullptr, wide(url).c_str(), to.c_str(), 0, nullptr)); }
+
+static std::string contents(const std::wstring &path) {
+    std::ifstream file(std::filesystem::path(path), std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), {}};
+}
+
+static void report(UINT m, WPARAM a, LPARAM b = 0) { PostMessageW(FindWindowW(CLASS, nullptr), m, a, b); }
+
+static void check(bool asked) {
+    checked = GetTickCount64();
+    std::thread([asked] {
+        std::error_code e;
+        std::wstring file = std::filesystem::temp_directory_path(e) / L"Onshape Update.json";
+        bool reached = fetch("https://api.github.com/repos/" + repo + "/releases/latest", file);
+        std::string answer = reached ? contents(file) : "", current = version(), name = "Onshape.exe";
+        DeleteFileW(file.c_str());
+        uint8_t out[2048];
+        size_t n = ons_update(bytes(answer), answer.size(), bytes(current), current.size(), bytes(name), name.size(), out, sizeof out);
+        auto *found = new Update;
+        if (n) {
+            std::string all((char *)out, n);
+            size_t a = all.find('\n'), b = all.find('\n', a + 1);
+            *found = {all.substr(0, a), all.substr(a + 1, b - a - 1), all.substr(b + 1)};
+        }
+        report(WM_APP + 4, asked | reached << 1, (LPARAM)found);
+    }).detach();
+}
+
+// A running program cannot be overwritten, but it can be renamed. The next launch deletes it.
+static void install() {
+    std::thread([to = update] {
+        std::wstring me = own_path(), fresh = me + L".new", old = me + L".old";
+        bool done = fetch(to.url, fresh);
+        std::string file = done ? contents(fresh) : "";
+        done = done && ons_has_sha256(bytes(file), file.size(), bytes(to.sha256), to.sha256.size()) && MoveFileExW(me.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (done && !MoveFileExW(fresh.c_str(), me.c_str(), 0)) {
+            MoveFileExW(old.c_str(), me.c_str(), 0);
+            done = false;
+        }
+        DeleteFileW(fresh.c_str());
+        report(WM_APP + 5, done);
+    }).detach();
+}
+
+static void show_version(HWND w, bool reached) {
+    std::wstring mine = wide(version());
+    if (update.version.empty()) {
+        MessageBoxW(w, (L"Version " + mine + (reached ? L"\nUp to date" : L"\nCouldn\u2019t check for updates")).c_str(), L"Onshape Desktop", MB_OK);
+    } else if (MessageBoxW(w, (L"Version " + wide(update.version) + L" is available. You have " + mine + L".\n\nUpdate now?").c_str(), L"Onshape Desktop", MB_YESNO) == IDYES) {
+        install();
+    }
+}
+
 static void message(Page *p, const std::wstring &m) {
     int r, g, b;
     if (m == L"minimize") ShowWindow(p->window, SW_MINIMIZE);
@@ -457,6 +542,8 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         MARGINS edge = {0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(w, &edge);
         SetWindowPos(w, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        // In the menu that a right-click on the title bar opens.
+        AppendMenuW(GetSystemMenu(w, FALSE), MF_STRING, ABOUT, L"About Onshape");
         return 0;
     }
     case WM_NCCALCSIZE: {
@@ -493,7 +580,14 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     case WM_SIZE: fit(p); return 0;
     case WM_MOVE: if (p->control) p->control->NotifyParentWindowPositionChanged(); return 0;
     case WM_SETFOCUS: if (p->control) p->control->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC); return 0;
-    case WM_ACTIVATE: if (LOWORD(a) == WA_INACTIVE && p->web && !p->closing) keep_sign_in(p, [] {}); break;
+    case WM_ACTIVATE:
+        if (LOWORD(a) == WA_INACTIVE && p->web && !p->closing) keep_sign_in(p, [] {});
+        if (LOWORD(a) != WA_INACTIVE && (!checked || GetTickCount64() - checked > 86400000)) check(false);
+        break;
+    case WM_SYSCOMMAND:
+        if ((a & 0xFFF0) != ABOUT) break;
+        check(true);
+        return 0;
     case WM_APP: open_copied_link(w); return 0;
     case WM_APP + 1: {
         std::wstring pair = std::exchange(p->typed, L"");
@@ -513,6 +607,25 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         else send_part(p);
         return 0;
     case WM_APP + 3: tell(w, L"Onshape couldn\u2019t export this part."); return 0;
+    case WM_APP + 4: {
+        std::unique_ptr<Update> found((Update *)b);
+        bool asked = a & 1, reached = a & 2;
+        if (reached) update = *found;
+        std::wstring offer = wide(update.version);
+        // A new version is brought up once, and stays in About after that.
+        if (!asked && (offer.empty() || offer == setting(L"Offered"))) return 0;
+        if (!offer.empty()) set_setting(L"Offered", offer);
+        show_version(w, reached);
+        return 0;
+    }
+    case WM_APP + 5:
+        if (a) {
+            relaunch = true;
+            EnumThreadWindows(GetCurrentThreadId(), [](HWND each, LPARAM) -> BOOL { return PostMessageW(each, WM_CLOSE, 0, 0), TRUE; }, 0);
+        } else if (MessageBoxW(w, L"Onshape couldn\u2019t update itself.\n\nOpen the download page?", L"Onshape Desktop", MB_YESNO) == IDYES) {
+            open_outside(L"https://github.com/" + wide(repo) + L"/releases/latest");
+        }
+        return 0;
     case WM_TIMER:
         if (a == 1) DestroyWindow(w);
         else KillTimer(w, a), empty_outbox();
@@ -529,9 +642,9 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
     return DefWindowProcW(w, m, a, b);
 }
 
-void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *, size_t, uint64_t cache_limit) {
+void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *from, size_t from_len, const uint8_t *, size_t, uint64_t cache_limit) {
     // A second launch brings the first one forward.
-    CreateMutexW(nullptr, FALSE, L"OnshapeApp");
+    HANDLE only = CreateMutexW(nullptr, FALSE, L"OnshapeApp");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (HWND w = FindWindowW(CLASS, nullptr)) {
             if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
@@ -542,7 +655,10 @@ void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *, size_t, 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return;
     home.assign((const char *)home_url, home_len);
+    repo.assign((const char *)from, from_len);
     empty_outbox();
+    // What an update left behind, once the old version has had time to exit.
+    std::thread([] { Sleep(3000), DeleteFileW((own_path() + L".old").c_str()); }).detach();
 
     HINSTANCE me = GetModuleHandleW(nullptr);
     WNDCLASSEXW c = {};
@@ -575,5 +691,9 @@ void ons_run(const uint8_t *home_url, size_t home_len, const uint8_t *, size_t, 
         DispatchMessageW(&m);
     }
     env = {};
+    if (relaunch) {
+        CloseHandle(only);
+        ShellExecuteW(nullptr, L"open", own_path().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
     CoUninitialize();
 }

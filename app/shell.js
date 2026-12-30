@@ -42,15 +42,20 @@ R"JS(
   const css = new CSSStyleSheet();
   // The page stays put when a scroll runs past its end. Lists inside it still scroll.
   css.replaceSync('html, body { overscroll-behavior: none !important; }' + (windows ? `
-    ${BAR} { padding-right: 138px !important; app-region: drag; }
+    html { --ons-room: 138px; }
+    html.ons-update { --ons-room: 222px; }
+    ${BAR} { padding-right: var(--ons-room) !important; app-region: drag; }
     ${BAR} > *, ${BAR} ${EMPTY} > * { app-region: no-drag; }
     ${BAR} ${EMPTY} { app-region: drag; }
-    #ons-drag { position: fixed; inset: 0 138px auto 0; height: 28px; z-index: 2147483646; app-region: drag; }
+    #ons-drag { position: fixed; inset: 0 var(--ons-room) auto 0; height: 28px; z-index: 2147483646; app-region: drag; }
     html:has(${BAR}) #ons-drag { display: none; }
     #ons-buttons { position: fixed; top: 0; right: 0; height: 40px; display: flex; z-index: 2147483647; color: var(--ons-ink, #000); }
     #ons-buttons div { width: 46px; display: grid; place-items: center; font: 10px "Segoe Fluent Icons", "Segoe MDL2 Assets"; user-select: none; }
     #ons-buttons div:hover { background: rgb(128 128 128 / .22); }
-    #ons-buttons div:last-child:hover { background: #c42b1c; color: #fff; }`
+    #ons-buttons div:last-child:hover { background: #c42b1c; color: #fff; }
+    #ons-buttons button { width: 76px; height: 26px; margin: 7px 4px; border: 0; border-radius: 4px; background: #1b5cbe; color: #fff; font: 600 12px "Segoe UI"; app-region: no-drag; }
+    #ons-buttons button:hover { background: #174ea2; }
+    html:not(.ons-update) #ons-buttons button { display: none; }`
   : `html:not(.ons-full) ${BAR} { padding-left: 76px !important; }`));
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, css];
 
@@ -70,6 +75,15 @@ R"JS(
     drag.id = 'ons-drag';
     const buttons = document.createElement('div');
     buttons.id = 'ons-buttons';
+    // Only there while a newer version is.
+    const update = document.createElement('button');
+    update.onclick = () => { update.disabled = true; update.textContent = 'Updating…'; send('update'); };
+    window.onsUpdate = on => {
+      document.documentElement.classList.toggle('ons-update', on);
+      update.disabled = false;
+      update.textContent = 'Update';
+    };
+    buttons.append(update);
     for (const [name, glyph] of [['minimize', '\uE921'], ['maximize', '\uE922'], ['close', '\uE8BB']]) {
       const b = document.createElement('div');
       b.textContent = glyph;
@@ -77,7 +91,7 @@ R"JS(
       b.onclick = () => send(name);
       buttons.append(b);
     }
-    window.onsMaximized = on => { buttons.children[1].textContent = on ? '\uE923' : '\uE922'; };
+    window.onsMaximized = on => { buttons.children[2].textContent = on ? '\uE923' : '\uE922'; };
     document.documentElement.append(drag, buttons);
     send('ready');
     // The window's top edge and the buttons follow the color of whatever is at the top of the page.
@@ -93,8 +107,20 @@ R"JS(
         return;
       }
     };
-    color();
-    setInterval(color, 1000);
+    // The account menu is made again when Onshape changes pages.
+    const about = () => {
+      const last = document.querySelector('.dropdown-menu [data-automation=sign-out-button]')?.closest('li');
+      if (!last || last.parentElement.querySelector('.ons-about')) return;
+      const item = document.createElement('li'), link = document.createElement('a');
+      link.className = 'dropdown-item ons-about';
+      link.textContent = 'About Onshape Desktop';
+      link.onclick = () => send('about');
+      item.append(link);
+      last.before(item);
+    };
+    const keep = () => { color(); about(); };
+    keep();
+    setInterval(keep, 1000);
   };
   document.readyState === 'loading' ? addEventListener('DOMContentLoaded', build) : build();
 })();

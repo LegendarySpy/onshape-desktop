@@ -365,6 +365,15 @@ static void install() {
     }).detach();
 }
 
+// Shows or hides the page's Update button.
+static void mark_update(Page *p) { if (p->web) p->web->ExecuteScript(update.version.empty() ? L"window.onsUpdate?.(false)" : L"window.onsUpdate?.(true)", nullptr); }
+
+static BOOL CALLBACK mark_window(HWND w, LPARAM) {
+    wchar_t name[32];
+    if (GetClassNameW(w, name, 32) && !wcscmp(name, CLASS)) if (auto p = (Page *)GetWindowLongPtrW(w, GWLP_USERDATA)) mark_update(p);
+    return TRUE;
+}
+
 static void show_version(HWND w, bool reached) {
     std::wstring mine = wide(version());
     if (update.version.empty()) {
@@ -379,7 +388,9 @@ static void message(Page *p, const std::wstring &m) {
     if (m == L"minimize") ShowWindow(p->window, SW_MINIMIZE);
     if (m == L"maximize") ShowWindow(p->window, IsZoomed(p->window) ? SW_RESTORE : SW_MAXIMIZE);
     if (m == L"close") PostMessageW(p->window, WM_CLOSE, 0, 0);
-    if (m == L"ready") fit(p);
+    if (m == L"ready") fit(p), mark_update(p);
+    if (m == L"about") check(true);
+    if (m == L"update" && !update.version.empty()) install();
     if (m.starts_with(L"parts ")) {
         p->parts = m.substr(6);
         PostMessageW(p->window, WM_APP + 2, 0, 0);
@@ -611,6 +622,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         std::unique_ptr<Update> found((Update *)b);
         bool asked = a & 1, reached = a & 2;
         if (reached) update = *found;
+        EnumThreadWindows(GetCurrentThreadId(), mark_window, 0);
         std::wstring offer = wide(update.version);
         // A new version is brought up once, and stays in About after that.
         if (!asked && (offer.empty() || offer == setting(L"Offered"))) return 0;
@@ -622,7 +634,10 @@ static LRESULT CALLBACK window_proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         if (a) {
             relaunch = true;
             EnumThreadWindows(GetCurrentThreadId(), [](HWND each, LPARAM) -> BOOL { return PostMessageW(each, WM_CLOSE, 0, 0), TRUE; }, 0);
-        } else if (MessageBoxW(w, L"Onshape couldn\u2019t update itself.\n\nOpen the download page?", L"Onshape Desktop", MB_YESNO) == IDYES) {
+            return 0;
+        }
+        EnumThreadWindows(GetCurrentThreadId(), mark_window, 0);
+        if (MessageBoxW(w, L"Onshape couldn\u2019t update itself.\n\nOpen the download page?", L"Onshape Desktop", MB_YESNO) == IDYES) {
             open_outside(L"https://github.com/" + wide(repo) + L"/releases/latest");
         }
         return 0;

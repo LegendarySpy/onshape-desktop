@@ -59,6 +59,43 @@ R"JS(
   : `html:not(.ons-full) ${BAR} { padding-left: 76px !important; }`));
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, css];
 
+  // Right-clicking anything that has a page of its own offers to open it in a window.
+  const OPEN = 'Open in new window', ITEM = '.context-menu-item-span, .dropdown-item, [role=menuitem]';
+  const pageOf = e => {
+    const tab = e.closest('tab-list-item[data-id]')?.dataset.id;
+    if (tab && /\/e\/\w+/.test(location.pathname)) return location.origin + location.pathname.replace(/\/e\/\w+/, '/e/' + tab);
+    const link = e.closest('a[href]') || e.closest('tr, li, [role=row]')?.querySelector('a[href*="/documents/"]');
+    return link && link.origin === location.origin && link.pathname.startsWith('/documents') ? link.href : '';
+  };
+  addEventListener('contextmenu', e => {
+    const url = e.target instanceof Element ? pageOf(e.target) : '';
+    const offer = () => {
+      const items = [...document.querySelectorAll(ITEM)].filter(i => i.offsetParent);
+      // Onshape's own, which works the same.
+      const own = items.filter(i => i.textContent.trim() === OPEN || /^open in new (browser )?tab$/i.test(i.textContent.trim()));
+      for (const i of own) {
+        const text = [...i.childNodes].find(n => n.nodeType === 3 && n.data.trim()) || i;
+        if (i.textContent.trim() !== OPEN) text.textContent = OPEN;
+      }
+      const menu = [...document.querySelectorAll('.context-menu-root')].find(m => m.offsetParent || m.getClientRects().length);
+      if (own.length || !url || !menu) return;
+      const item = document.createElement('li'), name = document.createElement('span');
+      item.className = 'context-menu-item';
+      name.className = 'context-menu-item-span';
+      name.textContent = OPEN;
+      item.append(name);
+      item.addEventListener('mouseenter', () => item.classList.add('context-menu-hover'));
+      item.addEventListener('mouseleave', () => item.classList.remove('context-menu-hover'));
+      item.addEventListener('mouseup', e => {
+        e.stopPropagation();
+        document.querySelector('#context-menu-layer')?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+        open(url, '_blank');
+      });
+      menu.prepend(item);
+    };
+    for (const wait of [0, 60, 250]) setTimeout(offer, wait);
+  }, true);
+
   if (!windows) {
     addEventListener('mousedown', e => {
       if (e.button || !(e.target instanceof Element)) return;

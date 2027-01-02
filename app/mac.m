@@ -75,7 +75,7 @@ static void save_sign_in(NSArray<NSString *> *pair) {
 - (void)mouseDown:(NSEvent *)e { _press = e; [super mouseDown:e]; }
 - (void)willOpenMenu:(NSMenu *)menu withEvent:(NSEvent *)e {
     [super willOpenMenu:menu withEvent:e];
-    NSArray *drop = @[ @"Reload", @"GoBack", @"GoForward", @"OpenLinkInNewWindow", @"DownloadLinkedFile", @"OpenImageInNewWindow", @"OpenFrameInNewWindow" ];
+    NSArray *drop = @[ @"Reload", @"GoBack", @"GoForward", @"DownloadLinkedFile", @"OpenImageInNewWindow", @"OpenFrameInNewWindow" ];
     for (NSMenuItem *item in menu.itemArray.copy) {
         NSString *name = [item.identifier stringByReplacingOccurrencesOfString:@"WKMenuItemIdentifier" withString:@""];
         if (name && [drop containsObject:name]) [menu removeItem:item];

@@ -63,12 +63,15 @@ R"JS(
   const OPEN = 'Open in new window', ITEM = '.context-menu-item-span, .dropdown-item, [role=menuitem]';
   const pageOf = e => {
     const tab = e.closest('tab-list-item[data-id]')?.dataset.id;
-    if (tab && /\/e\/\w+/.test(location.pathname)) return location.origin + location.pathname.replace(/\/e\/\w+/, '/e/' + tab);
+    // Folders are in the tab bar too, but have no page.
+    if (tab) return !/^[0-9a-f]{24}$/.test(tab) || !/\/e\/\w+/.test(location.pathname) ? '' : location.origin + location.pathname.replace(/\/e\/\w+/, '/e/' + tab);
     const link = e.closest('a[href]') || e.closest('tr, li, [role=row]')?.querySelector('a[href*="/documents/"]');
     return link && link.origin === location.origin && link.pathname.startsWith('/documents') ? link.href : '';
   };
   addEventListener('contextmenu', e => {
     const url = e.target instanceof Element ? pageOf(e.target) : '';
+    // A menu that Onshape uses again still has the last one, for another page.
+    document.querySelectorAll('.ons-open').forEach(i => i.remove());
     const offer = () => {
       const items = [...document.querySelectorAll(ITEM)].filter(i => i.offsetParent);
       // Onshape's own, which works the same.
@@ -80,7 +83,7 @@ R"JS(
       const menu = [...document.querySelectorAll('.context-menu-root')].find(m => m.offsetParent || m.getClientRects().length);
       if (own.length || !url || !menu) return;
       const item = document.createElement('li'), name = document.createElement('span');
-      item.className = 'context-menu-item';
+      item.className = 'context-menu-item ons-open';
       name.className = 'context-menu-item-span';
       name.textContent = OPEN;
       item.append(name);
